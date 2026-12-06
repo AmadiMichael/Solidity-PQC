@@ -15,7 +15,7 @@ pragma solidity ^0.8.13;
  *  - Hash the message into 256 bits.
  *  - For each bit of the message and its index, where the bit value is 0, you reveal the 0th secret of the corresponding index of the private key.
  *    where the bit value is 1, you reveal the 1st secret of the corresponding index of the private key.
- *  - The signature are the 256 revealed secrets.
+ *  - The signature are the 256 revealed secrets. This is 8KB.
  *
  *
  * Verifying:
