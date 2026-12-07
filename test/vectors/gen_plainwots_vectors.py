@@ -10,9 +10,9 @@ Scheme (w = 16):
   - H(x)              = keccak256(x)              (x is 32 bytes)
   - privateKey[i]     = keccak256(seed || uint256(i))
   - publicKey[i]      = H^15(privateKey[i])
-  - nibble i of h     = (uint256(h) >> (4 * i)) & 15        for i in [0, 64)   (least-significant nibble first)
+  - nibble i of h     = (uint256(h) >> (4 * (63 - i))) & 15 for i in [0, 64)   (most-significant nibble first)
   - checksum          = sum(15 - nibble_i for i in [0, 64))  (0 ..= 960)
-  - checksum nibble j = (checksum >> (4 * j)) & 15          for j in [0, 3)    (least-significant nibble first)
+  - checksum nibble j = (checksum >> (4 * (2 - j))) & 15    for j in [0, 3)    (most-significant nibble first)
   - digits            = 64 message nibbles ++ 3 checksum nibbles
   - signature[i]      = H^digits[i](privateKey[i])
   - verify: H^(15 - digits[i])(signature[i]) == publicKey[i] for all i
@@ -48,7 +48,7 @@ def keygen(seed: bytes):
 
 def message_nibbles(h: bytes):
     v = int.from_bytes(h, "big")
-    return [(v >> (4 * i)) & 15 for i in range(LEN1)]
+    return [(v >> (4 * (LEN1 - 1 - i))) & 15 for i in range(LEN1)]
 
 
 def checksum_of(nibbles):
@@ -59,7 +59,7 @@ def digits_of(h: bytes):
     m = message_nibbles(h)
     c = checksum_of(m)
     assert 0 <= c <= LEN1 * MAX < 16 ** LEN2
-    return m + [(c >> (4 * j)) & 15 for j in range(LEN2)]
+    return m + [(c >> (4 * (LEN2 - 1 - j))) & 15 for j in range(LEN2)]
 
 
 def sign_digits(sk, digits):
@@ -76,7 +76,7 @@ def verify(pk, h: bytes, sig) -> bool:
 
 
 def from_nibbles(nibbles) -> bytes:
-    return sum(n << (4 * i) for i, n in enumerate(nibbles)).to_bytes(32, "big")
+    return sum(n << (4 * (LEN1 - 1 - i)) for i, n in enumerate(nibbles)).to_bytes(32, "big")
 
 
 def vector(name, key, h, sig, valid, message=None):
@@ -150,12 +150,12 @@ def main():
 
     add("invalid/signed with other key", "A", h, sign(skB, h), False)
 
-    # Most-significant-nibble-first ordering (wrong nibble order).
+    # Least-significant-nibble-first ordering (wrong nibble order).
     v = int.from_bytes(h, "big")
-    msb_nibbles = [(v >> (4 * (63 - i))) & 15 for i in range(LEN1)]
-    c = checksum_of(msb_nibbles)
-    msb_digits = msb_nibbles + [(c >> (4 * (2 - j))) & 15 for j in range(LEN2)]
-    add("invalid/most-significant nibble first", "A", h, sign_digits(skA, msb_digits), False)
+    lsb_nibbles = [(v >> (4 * i)) & 15 for i in range(LEN1)]
+    c = checksum_of(lsb_nibbles)
+    lsb_digits = lsb_nibbles + [(c >> (4 * j)) & 15 for j in range(LEN2)]
+    add("invalid/least-significant nibble first", "A", h, sign_digits(skA, lsb_digits), False)
 
     # Forward-chain forgery on a message nibble: bump nibble k by one, hash sig[k] once more,
     # keep checksum signature unchanged. The checksum must catch this.

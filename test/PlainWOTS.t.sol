@@ -5,9 +5,9 @@ import {Test} from "forge-std/Test.sol";
 import {PlainWOTS} from "src/PlainWOTS.sol";
 
 /// Test-side signer. Spec (w = 16, see test/vectors/gen_plainwots_vectors.py):
-///   nibble i  = (uint256(h) >> 4i) & 15 for i < 64          (least-significant nibble first)
+///   nibble i  = (uint256(h) >> 4(63 - i)) & 15 for i < 64   (most-significant nibble first, like Lamport)
 ///   checksum  = sum(15 - nibble_i)                         (0 ..= 960)
-///   digit 64+j = (checksum >> 4j) & 15 for j < 3            (least-significant nibble first)
+///   digit 64+j = (checksum >> 4(2 - j)) & 15 for j < 3      (most-significant nibble first)
 ///   sig[i]    = H^digit_i(sk[i]),  pk[i] = H^15(sk[i]),  H(x) = keccak256(abi.encodePacked(x))
 library WOTSSigs {
     uint256 internal constant LEN1 = 64;
@@ -35,7 +35,7 @@ library WOTSSigs {
     }
 
     function nibble(bytes32 messageHash, uint256 i) internal pure returns (uint256) {
-        return (uint256(messageHash) >> (4 * i)) & 15;
+        return (uint256(messageHash) >> (4 * (LEN1 - 1 - i))) & 15;
     }
 
     function checksum(bytes32 messageHash) internal pure returns (uint256 c) {
@@ -50,7 +50,7 @@ library WOTSSigs {
         }
         uint256 c = checksum(messageHash);
         for (uint256 j; j < 3; j++) {
-            d[LEN1 + j] = (c >> (4 * j)) & 15;
+            d[LEN1 + j] = (c >> (4 * (2 - j))) & 15;
         }
     }
 
@@ -72,7 +72,7 @@ library WOTSSigs {
     function fromNibbles(uint256[64] memory n) internal pure returns (bytes32) {
         uint256 v;
         for (uint256 i; i < LEN1; i++) {
-            v |= n[i] << (4 * i);
+            v |= n[i] << (4 * (LEN1 - 1 - i));
         }
         return bytes32(v);
     }
@@ -221,16 +221,33 @@ contract PlainWOTSTest is Test {
         n[63] = 9; // 19 zero nibbles (285) + (15 - 9) = 291 = 0x123
         bytes32 h = WOTSSigs.fromNibbles(n);
         assertEq(WOTSSigs.checksum(h), 0x123);
+        uint256[67] memory d = WOTSSigs.digits(h);
+        assertEq(d[64], 1, "checksum digits should be most-significant first");
+        assertEq(d[65], 2);
+        assertEq(d[66], 3);
         assertTrue(PlainWOTS.verify(pk, h, WOTSSigs.signHash(sk, h)));
     }
 
-    /// Nibble order is least-significant first: a signature with most-significant-first digits fails.
-    function test_nibbleOrder_isLeastSignificantFirst() public view {
-        bytes32 h = bytes32(uint256(0xf)); // nibble 0 == 15, every other nibble 0
+    /// Nibble order is most-significant first (consistent with Lamport): nibble 0 is the top 4 bits.
+    /// A signature built least-significant-nibble first must be rejected.
+    function test_nibbleOrder_isMostSignificantFirst() public view {
+        bytes32 h = bytes32(uint256(0xf) << 252); // nibble 0 == 15, every other nibble 0
         bytes32[67] memory sig = WOTSSigs.signHash(sk, h);
-        assertEq(sig[0], pk[0], "nibble 0 should be the lowest 4 bits");
-        assertEq(sig[63], sk[63], "nibble 63 should be the highest 4 bits");
+        assertEq(sig[0], pk[0], "nibble 0 should be the highest 4 bits");
+        assertEq(sig[63], sk[63], "nibble 63 should be the lowest 4 bits");
         assertTrue(PlainWOTS.verify(pk, h, sig));
+
+        bytes32[67] memory lsbFirst;
+        uint256 c;
+        for (uint256 i; i < 64; i++) {
+            uint256 n = (uint256(h) >> (4 * i)) & 15;
+            c += 15 - n;
+            lsbFirst[i] = WOTSSigs.chain(sk[i], n);
+        }
+        for (uint256 j; j < 3; j++) {
+            lsbFirst[64 + j] = WOTSSigs.chain(sk[64 + j], (c >> (4 * j)) & 15);
+        }
+        assertFalse(PlainWOTS.verify(pk, h, lsbFirst), "least-significant-first signature accepted");
     }
 
     /// Corrupting any single signature element (message or checksum part) must be rejected.
@@ -278,7 +295,7 @@ contract PlainWOTSTest is Test {
         bytes32 h = bytes32(0); // all nibbles 0: every position can be advanced
         bytes32[67] memory sig = WOTSSigs.signHash(sk, h);
         for (uint256 i; i < 64; i++) {
-            bytes32 forgedHash = bytes32(uint256(1) << (4 * i));
+            bytes32 forgedHash = bytes32(uint256(1) << (4 * (63 - i)));
             bytes32[67] memory forged = sig;
             forged[i] = keccak256(abi.encodePacked(sig[i]));
             assertFalse(

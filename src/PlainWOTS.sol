@@ -44,7 +44,7 @@ pragma solidity ^0.8.13;
  *
  *
  * Verifying:
- *  - For each of the 67 values. Hashing it (15 - nibble value) amount of times should land at the corresponding top.
+ *  - For each of the 67 signature values. Hashing it (15 - nibble value) amount of times should land at the corresponding top.
  */
 
 library PlainWOTS {
@@ -56,9 +56,10 @@ library PlainWOTS {
         uint256 checksum;
 
         for (uint256 i; i < 67; i++) {
-            (uint256 value, uint256 index) = i < 64 ? (uint256(messageHash), i) : (checksum, i - 64);
+            (uint256 value, uint256 shiftBy) =
+                i < 64 ? (uint256(messageHash), (252 - (i * 4))) : (checksum, (8 - ((i - 64) * 4)));
 
-            uint256 nibble = (value >> (index * 4)) & 15;
+            uint256 nibble = (value >> shiftBy) & 15;
             uint256 check = 15 - nibble;
 
             bytes32 expectedTop = signature[i];
