@@ -26,16 +26,15 @@ pragma solidity ^0.8.13;
 library WOTSPlusC {
     uint256 constant S = 600;
 
-    /// @dev The last index of the public key is the public seed.
     /// @dev The last index of the signature is the counter that worked.
-    function verify(bytes32[65] memory publicKey, bytes32 messageHash, bytes32[65] memory signature)
+    function verify(bytes32 publicSeed, bytes32 publicKey, bytes32 messageHash, bytes32[65] memory signature)
         internal
         pure
         returns (bool)
     {
         // Check valid signature.
         // Get hash.
-        bytes32 hash = keccak256(abi.encodePacked(publicKey[64], uint256(0), uint256(0), messageHash, signature[64]));
+        bytes32 hash = keccak256(abi.encodePacked(publicSeed, uint256(0), uint256(0), messageHash, signature[64]));
         // Split into digits.
         uint256[] memory digits = new uint256[](64);
         uint256 sum;
@@ -45,14 +44,21 @@ library WOTSPlusC {
         if (sum != S) return false;
 
         // Check signature.
+        bytes32 expectedPublicKey;
         for (uint256 i; i < 64; i++) {
             bytes32 expectedTop = signature[i];
             for (uint256 j; j < 15 - digits[i]; j++) {
-                expectedTop = keccak256(abi.encodePacked(publicKey[64], i, digits[i] + j, expectedTop));
+                expectedTop = keccak256(abi.encodePacked(publicSeed, i, digits[i] + j, expectedTop));
             }
-            if (publicKey[i] != expectedTop) return false;
+
+            if (i == 0) {
+                expectedPublicKey = expectedTop;
+                continue;
+            }
+
+            expectedPublicKey = keccak256(abi.encodePacked(expectedPublicKey, expectedTop));
         }
 
-        return true;
+        return publicKey == expectedPublicKey;
     }
 }

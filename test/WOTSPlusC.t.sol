@@ -6,7 +6,9 @@ import {WOTSPlusC} from "src/WOTS+C.sol";
 
 /// Test-side signer. Spec (w = 16, 64 chains, S = 600; see test/vectors/gen_wotsplusc_vectors.py):
 ///   F(seed, i, s, x) = keccak256(abi.encodePacked(seed, uint256 i, uint256 s, x))   (absolute step s)
-///   sk[i]  = keccak256(privateSeed || uint256(i));  pk[i] = F-chain of sk[i], steps 0..14;  pk[64] = publicSeed
+///   sk[i]  = keccak256(privateSeed || uint256(i));  top[i] = F-chain of sk[i], steps 0..14
+///   publicKey = compressed tops: acc = top[0]; acc = keccak256(acc || top[i]) for i = 1..63
+///   verify(publicSeed, publicKey, messageHash, sig)
 ///   digest = keccak256(abi.encodePacked(publicSeed, uint256(0), uint256(0), messageHash, bytes32 counter))
 ///   digits = 64 nibbles of digest, most-significant first; valid only if they sum to S
 ///   sig[i] = F-chain of sk[i], steps 0..digit-1;  sig[64] = counter
@@ -32,11 +34,21 @@ library WOTSPlusCSigs {
         }
     }
 
-    function toPublicKey(bytes32[64] memory sk, bytes32 seed) internal pure returns (bytes32[65] memory pk) {
+    function toTops(bytes32[64] memory sk, bytes32 seed) internal pure returns (bytes32[64] memory tops) {
         for (uint256 i; i < LEN; i++) {
-            pk[i] = chain(seed, i, sk[i], 0, MAX);
+            tops[i] = chain(seed, i, sk[i], 0, MAX);
         }
-        pk[64] = seed;
+    }
+
+    function compress(bytes32[64] memory tops) internal pure returns (bytes32 acc) {
+        acc = tops[0];
+        for (uint256 i = 1; i < LEN; i++) {
+            acc = keccak256(abi.encodePacked(acc, tops[i]));
+        }
+    }
+
+    function toPublicKey(bytes32[64] memory sk, bytes32 seed) internal pure returns (bytes32) {
+        return compress(toTops(sk, seed));
     }
 
     function digits(bytes32 seed, bytes32 messageHash, bytes32 counter)
@@ -75,23 +87,28 @@ library WOTSPlusCSigs {
 
 /// Independent reference verifier for differential fuzzing.
 library ReferenceWOTSPlusC {
-    function verify(bytes32[65] memory pk, bytes32 messageHash, bytes32[65] memory sig) internal pure returns (bool) {
-        (uint256[64] memory d, uint256 sum) = WOTSPlusCSigs.digits(pk[64], messageHash, sig[64]);
-        bool ok = sum == 600;
+    function verify(bytes32 seed, bytes32 pk, bytes32 messageHash, bytes32[65] memory sig)
+        internal
+        pure
+        returns (bool)
+    {
+        (uint256[64] memory d, uint256 sum) = WOTSPlusCSigs.digits(seed, messageHash, sig[64]);
+        bytes32[64] memory tops;
         for (uint256 i; i < 64; i++) {
-            if (WOTSPlusCSigs.chain(pk[64], i, sig[i], d[i], 15 - d[i]) != pk[i]) ok = false;
+            tops[i] = WOTSPlusCSigs.chain(seed, i, sig[i], d[i], 15 - d[i]);
         }
-        return ok;
+        return sum == 600 && WOTSPlusCSigs.compress(tops) == pk;
     }
 }
 
 contract WOTSPlusCTest is Test {
     string internal constant VECTORS_PATH = "test/vectors/wotsplusc.json";
-    uint256 internal constant EXPECTED_VECTOR_COUNT = 36;
+    uint256 internal constant EXPECTED_VECTOR_COUNT = 39;
 
     bytes32 internal seed;
     bytes32[64] internal sk;
-    bytes32[65] internal pk;
+    bytes32[64] internal tops;
+    bytes32 internal pk;
 
     /// Valid (messageHash, counter) pairs for key A, taken from the vectors (grinding in fuzz runs is too slow).
     bytes32[] internal validHashes;
@@ -100,7 +117,8 @@ contract WOTSPlusCTest is Test {
     function setUp() public {
         seed = keccak256("sol-pqc wotsplusc KAT public seed A");
         sk = WOTSPlusCSigs.deriveSecrets("sol-pqc wotsplusc KAT private seed A");
-        pk = WOTSPlusCSigs.toPublicKey(sk, seed);
+        tops = WOTSPlusCSigs.toTops(sk, seed);
+        pk = WOTSPlusCSigs.compress(tops);
 
         string memory json = vm.readFile(VECTORS_PATH);
         for (uint256 v; vm.keyExistsJson(json, _vecKey(v, "")); v++) {
@@ -138,11 +156,12 @@ contract WOTSPlusCTest is Test {
                 assertEq(keccak256(message), messageHash, string.concat(name, ": messageHash != keccak256(message)"));
             }
 
-            bytes32[65] memory publicKey =
-                _load65(json, string.concat(".keys.", vm.parseJsonString(json, _vecKey(count, ".key"))), name);
+            string memory keyPath = string.concat(".keys.", vm.parseJsonString(json, _vecKey(count, ".key")));
+            bytes32 publicSeed = vm.parseJsonBytes32(json, string.concat(keyPath, ".publicSeed"));
+            bytes32 publicKey = vm.parseJsonBytes32(json, string.concat(keyPath, ".publicKey"));
             bytes32[65] memory signature = _load65(json, _vecKey(count, ".signature"), name);
 
-            if (WOTSPlusC.verify(publicKey, messageHash, signature) != expected) {
+            if (WOTSPlusC.verify(publicSeed, publicKey, messageHash, signature) != expected) {
                 failures++;
                 emit log_named_string(expected ? "valid vector REJECTED" : "invalid vector ACCEPTED", name);
             }
@@ -158,9 +177,12 @@ contract WOTSPlusCTest is Test {
         string memory json = vm.readFile(VECTORS_PATH);
         assertEq(vm.parseJsonUint(json, ".S"), WOTSPlusCSigs.S);
 
-        bytes32[65] memory pkJson = _load65(json, ".keys.keyA", "keyA");
-        for (uint256 i; i < 65; i++) {
-            assertEq(pk[i], pkJson[i], "keyA mismatch vs Python reference");
+        assertEq(vm.parseJsonBytes32(json, ".keys.keyA.publicSeed"), seed, "keyA seed mismatch");
+        assertEq(vm.parseJsonBytes32(json, ".keys.keyA.publicKey"), pk, "keyA compressed key mismatch");
+        bytes32[] memory topsJson = vm.parseJsonBytes32Array(json, ".keyATops");
+        assertEq(topsJson.length, 64);
+        for (uint256 i; i < 64; i++) {
+            assertEq(tops[i], topsJson[i], "keyA chain top mismatch vs Python reference");
         }
 
         uint256 checked;
@@ -192,7 +214,7 @@ contract WOTSPlusCTest is Test {
     function test_grind_matchesPython() public view {
         bytes32 c = WOTSPlusCSigs.grind(seed, keccak256(""));
         assertEq(uint256(c), 3078);
-        assertTrue(WOTSPlusC.verify(pk, keccak256(""), WOTSPlusCSigs.signWithCounter(sk, seed, keccak256(""), c)));
+        assertTrue(WOTSPlusC.verify(seed, pk, keccak256(""), WOTSPlusCSigs.signWithCounter(sk, seed, keccak256(""), c)));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -202,7 +224,7 @@ contract WOTSPlusCTest is Test {
     function test_valid_allKeyAPairs() public view {
         for (uint256 v; v < validHashes.length; v++) {
             (bytes32 h, bytes32[65] memory sig) = _valid(v);
-            assertTrue(WOTSPlusC.verify(pk, h, sig), vm.toString(h));
+            assertTrue(WOTSPlusC.verify(seed, pk, h, sig), vm.toString(h));
         }
     }
 
@@ -216,14 +238,14 @@ contract WOTSPlusCTest is Test {
         for (uint256 c; c < 25; c++) {
             (, uint256 sum) = WOTSPlusCSigs.digits(seed, h, bytes32(c));
             bytes32[65] memory sig = WOTSPlusCSigs.signWithCounter(sk, seed, h, bytes32(c));
-            assertEq(WOTSPlusC.verify(pk, h, sig), sum == 600, string.concat("counter ", vm.toString(c)));
+            assertEq(WOTSPlusC.verify(seed, pk, h, sig), sum == 600, string.concat("counter ", vm.toString(c)));
         }
     }
 
     function testFuzz_sumCheck_honestChains(bytes32 messageHash, bytes32 counter) public view {
         (, uint256 sum) = WOTSPlusCSigs.digits(seed, messageHash, counter);
         bytes32[65] memory sig = WOTSPlusCSigs.signWithCounter(sk, seed, messageHash, counter);
-        assertEq(WOTSPlusC.verify(pk, messageHash, sig), sum == 600);
+        assertEq(WOTSPlusC.verify(seed, pk, messageHash, sig), sum == 600);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -235,9 +257,9 @@ contract WOTSPlusCTest is Test {
         bytes32 counter = sig[64];
         for (uint256 delta = 1; delta <= 16; delta++) {
             sig[64] = bytes32(uint256(counter) + delta);
-            assertFalse(WOTSPlusC.verify(pk, h, sig));
+            assertFalse(WOTSPlusC.verify(seed, pk, h, sig));
             sig[64] = bytes32(uint256(counter) - (uint256(counter) >= delta ? delta : 0));
-            if (sig[64] != counter) assertFalse(WOTSPlusC.verify(pk, h, sig));
+            if (sig[64] != counter) assertFalse(WOTSPlusC.verify(seed, pk, h, sig));
         }
     }
 
@@ -247,7 +269,7 @@ contract WOTSPlusCTest is Test {
             (, bytes32[65] memory sig) = _valid(a);
             for (uint256 b; b < validHashes.length; b++) {
                 if (validHashes[a] == validHashes[b]) continue;
-                assertFalse(WOTSPlusC.verify(pk, validHashes[b], sig));
+                assertFalse(WOTSPlusC.verify(seed, pk, validHashes[b], sig));
             }
         }
     }
@@ -255,7 +277,7 @@ contract WOTSPlusCTest is Test {
     function testFuzz_differentMessage_fails(uint256 idx, bytes32 other) public view {
         (bytes32 h, bytes32[65] memory sig) = _valid(idx);
         vm.assume(other != h);
-        assertFalse(WOTSPlusC.verify(pk, other, sig));
+        assertFalse(WOTSPlusC.verify(seed, pk, other, sig));
     }
 
     /// Two valid signatures under one key have equal digit sums, so neither's digits dominate the other's:
@@ -276,7 +298,7 @@ contract WOTSPlusCTest is Test {
                 }
                 forged[64] = validCounters[b];
                 assertTrue(needsBackwards, "equal-sum digit vectors cannot dominate each other");
-                assertFalse(WOTSPlusC.verify(pk, validHashes[b], forged));
+                assertFalse(WOTSPlusC.verify(seed, pk, validHashes[b], forged));
                 pairs++;
             }
         }
@@ -289,17 +311,13 @@ contract WOTSPlusCTest is Test {
 
     function test_publicSeedChanged_fails() public view {
         (bytes32 h, bytes32[65] memory sig) = _valid(0);
-        bytes32[65] memory publicKey = pk;
-        publicKey[64] = keccak256("another seed");
-        assertFalse(WOTSPlusC.verify(publicKey, h, sig));
+        assertFalse(WOTSPlusC.verify(keccak256("another seed"), pk, h, sig));
     }
 
     function testFuzz_differentPublicSeed_fails(uint256 idx, bytes32 otherSeed) public view {
         vm.assume(otherSeed != seed);
         (bytes32 h, bytes32[65] memory sig) = _valid(idx);
-        bytes32[65] memory publicKey = pk;
-        publicKey[64] = otherSeed;
-        assertFalse(WOTSPlusC.verify(publicKey, h, sig));
+        assertFalse(WOTSPlusC.verify(otherSeed, pk, h, sig));
     }
 
     function test_wrongStepIndex_everyChain() public view {
@@ -313,7 +331,9 @@ contract WOTSPlusCTest is Test {
                 x = WOTSPlusCSigs.F(seed, i, s, x);
             }
             sig[i] = x;
-            assertFalse(WOTSPlusC.verify(pk, h, sig), string.concat("wrong step index accepted at ", vm.toString(i)));
+            assertFalse(
+                WOTSPlusC.verify(seed, pk, h, sig), string.concat("wrong step index accepted at ", vm.toString(i))
+            );
             sig[i] = original;
         }
     }
@@ -325,7 +345,9 @@ contract WOTSPlusCTest is Test {
             if (d[i] == 0) continue;
             bytes32 original = sig[i];
             sig[i] = WOTSPlusCSigs.chain(seed, (i + 1) % 64, sk[i], 0, d[i]);
-            assertFalse(WOTSPlusC.verify(pk, h, sig), string.concat("wrong chain index accepted at ", vm.toString(i)));
+            assertFalse(
+                WOTSPlusC.verify(seed, pk, h, sig), string.concat("wrong chain index accepted at ", vm.toString(i))
+            );
             sig[i] = original;
         }
     }
@@ -339,19 +361,83 @@ contract WOTSPlusCTest is Test {
         for (uint256 i; i < 65; i++) {
             bytes32 original = sig[i];
             sig[i] = original ^ bytes32(uint256(1) << 100);
-            assertFalse(WOTSPlusC.verify(pk, h, sig), string.concat("tampered element accepted at ", vm.toString(i)));
+            assertFalse(
+                WOTSPlusC.verify(seed, pk, h, sig), string.concat("tampered element accepted at ", vm.toString(i))
+            );
             sig[i] = original;
         }
     }
 
-    function test_tamperedPublicKey_everyIndex() public view {
+    /// Flipping any single bit of the compressed public key must be rejected.
+    function test_tamperedPublicKey_everyBit() public view {
         (bytes32 h, bytes32[65] memory sig) = _valid(1);
-        bytes32[65] memory publicKey = pk;
-        for (uint256 i; i < 65; i++) {
-            bytes32 original = publicKey[i];
-            publicKey[i] = original ^ bytes32(uint256(1) << 200);
-            assertFalse(WOTSPlusC.verify(publicKey, h, sig), string.concat("tampered pk accepted at ", vm.toString(i)));
-            publicKey[i] = original;
+        for (uint256 b; b < 256; b++) {
+            bytes32 publicKey = pk ^ bytes32(uint256(1) << b);
+            assertFalse(
+                WOTSPlusC.verify(seed, publicKey, h, sig), string.concat("tampered pk accepted, bit ", vm.toString(b))
+            );
+        }
+    }
+
+    function testFuzz_wrongPublicKey_fails(uint256 idx, bytes32 otherKey) public view {
+        vm.assume(otherKey != pk);
+        (bytes32 h, bytes32[65] memory sig) = _valid(idx);
+        assertFalse(WOTSPlusC.verify(seed, otherKey, h, sig));
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                      PUBLIC KEY COMPRESSION
+    //////////////////////////////////////////////////////////////*/
+
+    /// The compressed key is the sequential fold over the 64 tops, matching the Python reference.
+    function test_compression_isSequentialFold() public view {
+        bytes32 acc = tops[0];
+        for (uint256 i = 1; i < 64; i++) {
+            acc = keccak256(abi.encodePacked(acc, tops[i]));
+        }
+        assertEq(acc, pk);
+    }
+
+    /// Keys built from the right tops but compressed differently must be rejected.
+    function test_otherCompressions_fail() public view {
+        (bytes32 h, bytes32[65] memory sig) = _valid(0);
+
+        assertFalse(WOTSPlusC.verify(seed, keccak256(abi.encodePacked(tops)), h, sig), "flat hash of tops accepted");
+
+        bytes32[64] memory reversed;
+        for (uint256 i; i < 64; i++) {
+            reversed[i] = tops[63 - i];
+        }
+        assertFalse(WOTSPlusC.verify(seed, WOTSPlusCSigs.compress(reversed), h, sig), "reverse fold accepted");
+
+        assertFalse(WOTSPlusC.verify(seed, tops[0], h, sig), "first top alone accepted");
+        assertFalse(WOTSPlusC.verify(seed, tops[63], h, sig), "last top alone accepted");
+        assertFalse(WOTSPlusC.verify(seed, bytes32(0), h, sig), "zero key accepted");
+
+        bytes32 acc = tops[1];
+        for (uint256 i = 2; i < 64; i++) {
+            acc = keccak256(abi.encodePacked(acc, tops[i]));
+        }
+        assertFalse(WOTSPlusC.verify(seed, acc, h, sig), "fold without top 0 accepted");
+
+        acc = tops[0];
+        for (uint256 i = 1; i < 63; i++) {
+            acc = keccak256(abi.encodePacked(acc, tops[i]));
+        }
+        assertFalse(WOTSPlusC.verify(seed, acc, h, sig), "fold without top 63 accepted");
+    }
+
+    /// Swapping any two adjacent tops before folding gives a key the signature must not verify against.
+    function test_compression_isOrderSensitive() public view {
+        (bytes32 h, bytes32[65] memory sig) = _valid(0);
+        bytes32[64] memory t = tops;
+        for (uint256 i; i < 63; i++) {
+            (t[i], t[i + 1]) = (t[i + 1], t[i]);
+            assertFalse(
+                WOTSPlusC.verify(seed, WOTSPlusCSigs.compress(t), h, sig),
+                string.concat("swapped tops accepted at ", vm.toString(i))
+            );
+            (t[i], t[i + 1]) = (t[i + 1], t[i]);
         }
     }
 
@@ -363,7 +449,9 @@ contract WOTSPlusCTest is Test {
             if (d[i] == 15) continue;
             bytes32 original = sig[i];
             sig[i] = WOTSPlusCSigs.F(seed, i, d[i], original);
-            assertFalse(WOTSPlusC.verify(pk, h, sig), string.concat("advanced chain accepted at ", vm.toString(i)));
+            assertFalse(
+                WOTSPlusC.verify(seed, pk, h, sig), string.concat("advanced chain accepted at ", vm.toString(i))
+            );
             sig[i] = original;
         }
     }
@@ -375,7 +463,7 @@ contract WOTSPlusCTest is Test {
             if (d[i] == 0) continue;
             bytes32 original = sig[i];
             sig[i] = WOTSPlusCSigs.chain(seed, i, sk[i], 0, d[i] - 1);
-            assertFalse(WOTSPlusC.verify(pk, h, sig), string.concat("short chain accepted at ", vm.toString(i)));
+            assertFalse(WOTSPlusC.verify(seed, pk, h, sig), string.concat("short chain accepted at ", vm.toString(i)));
             sig[i] = original;
         }
     }
@@ -383,14 +471,13 @@ contract WOTSPlusCTest is Test {
     function test_signatureFromOtherKey_fails() public view {
         (bytes32 h, bytes32[65] memory sig) = _valid(0);
         bytes32[65] memory other = WOTSPlusCSigs.signWithCounter(WOTSPlusCSigs.deriveSecrets("other"), seed, h, sig[64]);
-        assertFalse(WOTSPlusC.verify(pk, h, other));
+        assertFalse(WOTSPlusC.verify(seed, pk, h, other));
     }
 
     function test_allZero_publicKeyAndSignature_fails() public pure {
-        bytes32[65] memory publicKey;
         bytes32[65] memory sig;
-        assertFalse(WOTSPlusC.verify(publicKey, bytes32(0), sig));
-        assertFalse(WOTSPlusC.verify(publicKey, bytes32(type(uint256).max), sig));
+        assertFalse(WOTSPlusC.verify(bytes32(0), bytes32(0), bytes32(0), sig));
+        assertFalse(WOTSPlusC.verify(bytes32(0), bytes32(0), bytes32(type(uint256).max), sig));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -402,17 +489,18 @@ contract WOTSPlusCTest is Test {
         index = bound(index, 0, 64);
         vm.assume(replacement != sig[index]);
         sig[index] = replacement;
-        assertFalse(WOTSPlusC.verify(pk, h, sig));
+        assertFalse(WOTSPlusC.verify(seed, pk, h, sig));
     }
 
     function testFuzz_matchesReference_arbitraryInputs(
-        bytes32[65] memory publicKey,
+        bytes32 publicSeed,
+        bytes32 publicKey,
         bytes32 messageHash,
         bytes32[65] memory signature
     ) public pure {
         assertEq(
-            WOTSPlusC.verify(publicKey, messageHash, signature),
-            ReferenceWOTSPlusC.verify(publicKey, messageHash, signature)
+            WOTSPlusC.verify(publicSeed, publicKey, messageHash, signature),
+            ReferenceWOTSPlusC.verify(publicSeed, publicKey, messageHash, signature)
         );
     }
 
@@ -422,8 +510,8 @@ contract WOTSPlusCTest is Test {
         for (uint256 i; i < 65; i++) {
             if ((corruptMask >> i) & 1 == 1) sig[i] = ~sig[i];
         }
-        bool result = WOTSPlusC.verify(pk, h, sig);
-        assertEq(result, ReferenceWOTSPlusC.verify(pk, h, sig));
+        bool result = WOTSPlusC.verify(seed, pk, h, sig);
+        assertEq(result, ReferenceWOTSPlusC.verify(seed, pk, h, sig));
         assertEq(result, corruptMask == 0);
     }
 

@@ -10,11 +10,13 @@ Scheme (w = 16, 64 chains, S = 600):
   - F(seed, i, s, x)  = keccak256(seed || uint256(i) || uint256(s) || x)   (same tweakable hash as WOTS+)
                         i = chain index, s = absolute step (the hash taking position s -> s + 1)
   - sk[i]             = keccak256(privateSeed || uint256(i))
-  - pk[i]             = F-chain of sk[i] through steps 0..14 (i < 64);  pk[64] = publicSeed
+  - top[i]            = F-chain of sk[i] through steps 0..14 (i < 64)
+  - publicKey         = compressed tops: acc = top[0]; acc = keccak256(acc || top[i]) for i = 1..63
+                        (verify takes publicSeed and this single bytes32)
   - counter           = bytes32, big-endian uint256 (signature[64])
   - digest            = keccak256(publicSeed || uint256(0) || uint256(0) || messageHash || counter)
   - digits            = 64 nibbles of digest, most-significant nibble first
-  - valid iff sum(digits) == S and F-chain of sig[i] through steps digits[i]..14 == pk[i] for all i
+  - valid iff sum(digits) == S and compress(F-chain of sig[i] through steps digits[i]..14) == publicKey
   - signer: smallest counter >= 0 with sum(digits) == S; sig[i] = F-chain of sk[i] through steps 0..digits[i]-1
 
 Grinding needs ~19k digests per signature (P(sum = 600) ~ 5.2e-5), so this script uses all CPU cores.
@@ -46,10 +48,18 @@ def chain(seed, x, i, start, steps, step_offset=0, chain_index=None):
     return x
 
 
+def compress(tops):
+    acc = tops[0]
+    for t in tops[1:]:
+        acc = keccak256(acc + t)
+    return acc
+
+
 def keygen(private_seed, public_seed):
+    """Returns (sk, tops, (publicSeed, compressedPublicKey))."""
     sk = [keccak256(private_seed + u256(i)) for i in range(LEN)]
-    pk = [chain(public_seed, sk[i], i, 0, MAX) for i in range(LEN)] + [public_seed]
-    return sk, pk
+    tops = [chain(public_seed, sk[i], i, 0, MAX) for i in range(LEN)]
+    return sk, tops, (public_seed, compress(tops))
 
 
 def digest(seed, mh, ctr, bind_seed=True):
@@ -76,24 +86,35 @@ def sign_digits(sk, seed, d, ctr, **kw):
     return [chain(seed, sk[i], i, 0, d[i], **kw) for i in range(LEN)] + [ctr]
 
 
-def verify(pk, mh, sig):
-    seed = pk[64]
+def verify(key, mh, sig):
+    seed, root = key
     d = digits_of(digest(seed, mh, sig[64]))
     if sum(d) != S:
         return False
-    return all(chain(seed, sig[i], i, d[i], MAX - d[i]) == pk[i] for i in range(LEN))
+    return compress([chain(seed, sig[i], i, d[i], MAX - d[i]) for i in range(LEN)]) == root
 
 
 def main():
     seedA = keccak256(b"sol-pqc wotsplusc KAT public seed A")
     seedB = keccak256(b"sol-pqc wotsplusc KAT public seed B")
-    skA, pkA = keygen(b"sol-pqc wotsplusc KAT private seed A", seedA)
-    skB, pkB = keygen(b"sol-pqc wotsplusc KAT private seed B", seedB)
-    _, pkA2 = keygen(b"sol-pqc wotsplusc KAT private seed A", seedB)
+    skA, topsA, keyA = keygen(b"sol-pqc wotsplusc KAT private seed A", seedA)
+    skB, _, keyB = keygen(b"sol-pqc wotsplusc KAT private seed B", seedB)
+    _, _, keyA2 = keygen(b"sol-pqc wotsplusc KAT private seed A", seedB)
     skSame = [keccak256(b"one secret for every chain")] * LEN
-    pkSame = [chain(seedA, skSame[i], i, 0, MAX) for i in range(LEN)] + [seedA]
-    pkAwrongSeed = pkA[:LEN] + [seedB]
-    keys = {"A": pkA, "B": pkB, "A2": pkA2, "Same": pkSame, "AwrongSeed": pkAwrongSeed}
+    topsSame = [chain(seedA, skSame[i], i, 0, MAX) for i in range(LEN)]
+    keys = {
+        "A": keyA,
+        "B": keyB,
+        "A2": keyA2,
+        "Same": (seedA, compress(topsSame)),
+        # Key A's compressed key paired with the wrong public seed.
+        "AwrongSeed": (seedB, keyA[1]),
+        # Key A's tops compressed differently: flat hash of all tops, and fold in reverse order.
+        "AflatHash": (seedA, keccak256(b"".join(topsA))),
+        "AreversedFold": (seedA, compress(list(reversed(topsA)))),
+        # Key A's tops with two adjacent tops swapped before folding.
+        "AswappedTops": (seedA, compress(topsA[:1] + [topsA[2], topsA[1]] + topsA[3:])),
+    }
 
     # ----- Every grind this script needs, run in parallel. ------------------
     valid_msgs = [
@@ -136,7 +157,7 @@ def main():
 
     def add(name, key, mh, sig, valid, message=None):
         assert verify(keys[key], mh, sig) == valid, f"reference self-check failed: {name}"
-        d = digits_of(digest(keys[key][64], mh, sig[64]))
+        d = digits_of(digest(keys[key][0], mh, sig[64]))
         vectors.append({
             "name": name,
             "key": "key" + key,
@@ -201,8 +222,13 @@ def main():
     forged = [chain(seedA, good[i], i, d1[i], d2[i] - d1[i]) if d2[i] >= d1[i] else good[i] for i in range(LEN)]
     add("invalid/forward forgery towards another valid (message, counter)", "A", h2, forged + [u256(c2)], False)
 
+    # Compressed public key binding.
+    add("invalid/public seed replaced (compressed key unchanged)", "AwrongSeed", h1, good, False)
+    add("invalid/key compressed as flat hash of all tops", "AflatHash", h1, good, False)
+    add("invalid/key compressed by folding tops in reverse", "AreversedFold", h1, good, False)
+    add("invalid/key compressed with tops 1 and 2 swapped", "AswappedTops", h1, good, False)
+
     # WOTS+ tweak binding.
-    add("invalid/public seed slot replaced", "AwrongSeed", h1, good, False)
     add("invalid/chains under other public seed", "A", h1, sign_digits(skA, seedB, d1, u256(c1)), False)
     add("invalid/plain keccak chains (no tweak)", "A", h1,
         [chain_plain(skA[i], d1[i]) for i in range(LEN)] + [u256(c1)], False)
@@ -234,12 +260,17 @@ def main():
         add(f"invalid/element {i} corrupted", "A", h1, bad, False)
     i = next(i for i in range(LEN) if d1[i] < MAX)
     bad = list(good)
-    bad[i] = pkA[i]
+    bad[i] = topsA[i]
     add(f"invalid/public key top used as element {i}", "A", h1, bad, False)
     add("invalid/chain elements reversed", "A", h1, list(reversed(good[:LEN])) + [good[64]], False)
     add("invalid/all-zero chain elements", "A", h1, [b"\x00" * 32] * LEN + [good[64]], False)
 
-    out = {"S": S, "keys": {"key" + k: [hx(p) for p in v] for k, v in keys.items()}, "vectors": vectors}
+    out = {
+        "S": S,
+        "keys": {"key" + k: {"publicSeed": hx(v[0]), "publicKey": hx(v[1])} for k, v in keys.items()},
+        "keyATops": [hx(t) for t in topsA],
+        "vectors": vectors,
+    }
     json.dump(out, sys.stdout, indent=1)
     sys.stdout.write("\n")
 
