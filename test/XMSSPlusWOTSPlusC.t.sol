@@ -3,6 +3,7 @@ pragma solidity ^0.8.13;
 
 import {Test} from "forge-std/Test.sol";
 import {XMSSPlusWOTSPlusC} from "src/XMSSPlusWOTSPlusC.sol";
+import {WOTSPlusC} from "src/WOTS+C.sol";
 import {WOTSPlusCSigs, ReferenceWOTSPlusC} from "test/WOTSPlusC.t.sol";
 
 /// Test-side XMSS signer. Spec (H = 4; see test/vectors/gen_xmss_wotsplusc_vectors.py):
@@ -115,20 +116,22 @@ library XMSSSigs {
 
 /// Independent reference verifier for differential fuzzing.
 library ReferenceXMSS {
-    function verify(XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s, bytes32 messageHash, bytes32[65] memory sig)
+    function verify(XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s, bytes32 messageHash, bytes32[66] memory sig)
         internal
         pure
         returns (bool)
     {
         bool merkle = XMSSSigs.merkleOk(s.publicSeed, s.compressedSigningPublicKey, s.leafIndex, s.authPath, s.root);
-        bool wots = ReferenceWOTSPlusC.verify(s.publicSeed, s.compressedSigningPublicKey, messageHash, sig);
+        bool wots = ReferenceWOTSPlusC.verify(
+            s.publicSeed, s.root, s.leafIndex, s.compressedSigningPublicKey, messageHash, sig
+        );
         return merkle && wots;
     }
 }
 
 contract XMSSPlusWOTSPlusCTest is Test {
     string internal constant VECTORS_PATH = "test/vectors/xmss_wotsplusc.json";
-    uint256 internal constant EXPECTED_VECTOR_COUNT = 74;
+    uint256 internal constant EXPECTED_VECTOR_COUNT = 78;
     bytes internal constant PRIVATE_SEED_A = "sol-pqc xmss KAT private seed A";
 
     bytes32 internal seed;
@@ -137,7 +140,9 @@ contract XMSSPlusWOTSPlusCTest is Test {
     bytes32[16] internal leaves;
 
     bytes32 internal helloHash;
-    bytes32 internal helloCounter;
+    /// Per-leaf (R, counter) for "hello world": the WOTS+C digest binds root and leafIndex, so each leaf grinds its own.
+    bytes32[16] internal helloRs;
+    bytes32[16] internal helloCounters;
 
     function setUp() public {
         string memory json = vm.readFile(VECTORS_PATH);
@@ -151,8 +156,11 @@ contract XMSSPlusWOTSPlusCTest is Test {
         rootB = vm.parseJsonBytes32(json, ".keys.keyB.root");
 
         helloHash = keccak256("hello world");
-        // Vector 0 is leaf 0 signing "hello world"; every leaf uses the same counter for a message.
-        helloCounter = bytes32(vm.parseJsonUint(json, _vecKey(0, ".counter")));
+        // Vectors 0..15 are leaf 0..15 signing "hello world".
+        for (uint256 L; L < 16; L++) {
+            helloRs[L] = vm.parseJsonBytes32(json, _vecKey(L, ".R"));
+            helloCounters[L] = bytes32(vm.parseJsonUint(json, _vecKey(L, ".counter")));
+        }
     }
 
     function _info(uint256 leafIndex) internal view returns (XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s) {
@@ -164,14 +172,14 @@ contract XMSSPlusWOTSPlusCTest is Test {
     }
 
     /// Leaf `leafIndex` signing "hello world".
-    function _sign(uint256 leafIndex) internal view returns (bytes32[65] memory) {
+    function _sign(uint256 leafIndex) internal view returns (bytes32[66] memory) {
+        WOTSPlusCSigs.Ctx memory c =
+            WOTSPlusCSigs.Ctx(seed, leaves[leafIndex], helloRs[leafIndex], root, leafIndex, helloHash);
         return
-            WOTSPlusCSigs.signWithCounter(
-                XMSSSigs.leafSecrets(PRIVATE_SEED_A, leafIndex), seed, helloHash, helloCounter
-            );
+            WOTSPlusCSigs.signWithCounter(XMSSSigs.leafSecrets(PRIVATE_SEED_A, leafIndex), c, helloCounters[leafIndex]);
     }
 
-    function _verify(XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s, bytes32[65] memory sig)
+    function _verify(XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s, bytes32[66] memory sig)
         internal
         pure
         returns (bool)
@@ -200,7 +208,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
             }
 
             XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _loadInfo(json, count);
-            bytes32[65] memory signature = _load65(vm.parseJsonBytes32Array(json, _vecKey(count, ".signature")), name);
+            bytes32[66] memory signature = _load66(vm.parseJsonBytes32Array(json, _vecKey(count, ".signature")), name);
 
             if (XMSSPlusWOTSPlusC.verify(s, messageHash, signature) != expected) {
                 failures++;
@@ -233,9 +241,9 @@ contract XMSSPlusWOTSPlusCTest is Test {
             for (uint256 k; k < 4; k++) {
                 assertEq(s.authPath[k], path[k], name);
             }
-            bytes32[65] memory expectedSig = _load65(vm.parseJsonBytes32Array(json, _vecKey(v, ".signature")), name);
-            bytes32[65] memory sig = _sign(v);
-            for (uint256 i; i < 65; i++) {
+            bytes32[66] memory expectedSig = _load66(vm.parseJsonBytes32Array(json, _vecKey(v, ".signature")), name);
+            bytes32[66] memory sig = _sign(v);
+            for (uint256 i; i < 66; i++) {
                 assertEq(sig[i], expectedSig[i], name);
             }
         }
@@ -259,7 +267,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
     function test_leafIndex_onlyOwnIndexAccepted() public view {
         for (uint256 L; L < 16; L++) {
             XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(L);
-            bytes32[65] memory sig = _sign(L);
+            bytes32[66] memory sig = _sign(L);
             for (uint256 idx; idx < 16; idx++) {
                 s.leafIndex = idx;
                 assertEq(
@@ -276,7 +284,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
     function test_leafIndexOutOfRange_fails() public view {
         for (uint256 L; L < 16; L++) {
             XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(L);
-            bytes32[65] memory sig = _sign(L);
+            bytes32[66] memory sig = _sign(L);
             uint256[5] memory bad = [L + 16, L + 32, L + 16 * 1000, L | (1 << 255), type(uint256).max - 15 + L];
             for (uint256 j; j < bad.length; j++) {
                 s.leafIndex = bad[j];
@@ -291,7 +299,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
     function test_tamperedAuthPath_everyLeafEveryLevel() public view {
         for (uint256 L; L < 16; L++) {
             XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(L);
-            bytes32[65] memory sig = _sign(L);
+            bytes32[66] memory sig = _sign(L);
             for (uint256 k; k < 4; k++) {
                 bytes32 original = s.authPath[k];
                 s.authPath[k] = original ^ bytes32(uint256(1));
@@ -304,7 +312,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
     function test_authPathOfOtherLeaf_fails() public view {
         for (uint256 L; L < 16; L++) {
             XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(L);
-            bytes32[65] memory sig = _sign(L);
+            bytes32[66] memory sig = _sign(L);
             for (uint256 M; M < 16; M++) {
                 if (M == L) continue;
                 s.authPath = XMSSSigs.authPath(leaves, seed, M);
@@ -324,7 +332,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
 
     function test_wrongRoot_fails() public view {
         XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(6);
-        bytes32[65] memory sig = _sign(6);
+        bytes32[66] memory sig = _sign(6);
 
         bytes32[5] memory roots;
         roots[0] = bytes32(0);
@@ -343,7 +351,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
     function test_misEncodedTrees_fail() public view {
         string[5] memory names = ["correct", "untweaked", "height 0-based", "child index", "no seed"];
         for (uint256 L; L < 16; L++) {
-            bytes32[65] memory sig = _sign(L);
+            bytes32[66] memory sig = _sign(L);
             for (uint256 variant = 1; variant <= 4; variant++) {
                 // For leaves 0 and 1 every parent on the path has index 0 (== 2 * 0), so the child-index tree
                 // agrees with the correct one along the path: its root really does commit to that leaf.
@@ -375,7 +383,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
     /// A signature by leaf L presented with any other leaf's key, path and index must be rejected.
     function test_signatureUnderOtherLeaf_fails() public view {
         for (uint256 L; L < 16; L++) {
-            bytes32[65] memory sig = _sign(L);
+            bytes32[66] memory sig = _sign(L);
             for (uint256 M; M < 16; M++) {
                 if (M == L) continue;
                 assertFalse(
@@ -388,11 +396,31 @@ contract XMSSPlusWOTSPlusCTest is Test {
     /// Leaf M's key with leaf L's path and index must be rejected (the Merkle proof binds the key).
     function test_otherLeafKey_withOwnPath_fails() public view {
         XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(6);
-        bytes32[65] memory sig = _sign(6);
+        bytes32[66] memory sig = _sign(6);
         for (uint256 M; M < 16; M++) {
             if (M == 6) continue;
             s.compressedSigningPublicKey = leaves[M];
             assertFalse(_verify(s, sig), string.concat("leaf key ", vm.toString(M)));
+        }
+    }
+
+    /// The WOTS+C digest binds (root, leafIndex): checked directly on the WOTS+C layer, a leaf's signature
+    /// verifies only in its own tree position, not at another index, under another root, or standalone.
+    function test_wotsContextBinding_everyLeaf() public view {
+        for (uint256 L; L < 16; L++) {
+            bytes32[66] memory sig = _sign(L);
+            assertTrue(
+                WOTSPlusC.verify(seed, root, L, leaves[L], helloHash, sig), string.concat("leaf ", vm.toString(L))
+            );
+            assertFalse(WOTSPlusC.verify(seed, bytes32(0), 0, leaves[L], helloHash, sig), "standalone");
+            assertFalse(WOTSPlusC.verify(seed, rootB, L, leaves[L], helloHash, sig), "other root");
+            for (uint256 M; M < 16; M++) {
+                if (M == L) continue;
+                assertFalse(
+                    WOTSPlusC.verify(seed, root, M, leaves[L], helloHash, sig),
+                    string.concat("leaf ", vm.toString(L), " at index ", vm.toString(M))
+                );
+            }
         }
     }
 
@@ -412,8 +440,8 @@ contract XMSSPlusWOTSPlusCTest is Test {
 
     function test_tamperedSignature_everyIndex() public view {
         XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(11);
-        bytes32[65] memory sig = _sign(11);
-        for (uint256 i; i < 65; i++) {
+        bytes32[66] memory sig = _sign(11);
+        for (uint256 i; i < 66; i++) {
             bytes32 original = sig[i];
             sig[i] = original ^ bytes32(uint256(1) << 7);
             assertFalse(_verify(s, sig), string.concat("tampered element accepted at ", vm.toString(i)));
@@ -423,7 +451,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
 
     function test_allZero_fails() public pure {
         XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s;
-        bytes32[65] memory sig;
+        bytes32[66] memory sig;
         assertFalse(XMSSPlusWOTSPlusC.verify(s, bytes32(0), sig));
     }
 
@@ -462,8 +490,8 @@ contract XMSSPlusWOTSPlusCTest is Test {
 
     function testFuzz_tamperedSignature_fails(uint256 L, uint256 index, bytes32 value) public view {
         L = bound(L, 0, 15);
-        index = bound(index, 0, 64);
-        bytes32[65] memory sig = _sign(L);
+        index = bound(index, 0, 65);
+        bytes32[66] memory sig = _sign(L);
         vm.assume(value != sig[index]);
         sig[index] = value;
         assertFalse(_verify(_info(L), sig));
@@ -472,7 +500,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
     function testFuzz_matchesReference_arbitraryInputs(
         XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s,
         bytes32 messageHash,
-        bytes32[65] memory sig
+        bytes32[66] memory sig
     ) public pure {
         assertEq(XMSSPlusWOTSPlusC.verify(s, messageHash, sig), ReferenceXMSS.verify(s, messageHash, sig));
     }
@@ -487,27 +515,27 @@ contract XMSSPlusWOTSPlusCTest is Test {
         XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(L);
         s.leafIndex = leafIndex % 64; // mostly in range, sometimes aliased
         s.authPath = XMSSSigs.authPath(leaves, seed, pathFrom);
-        bytes32[65] memory sig = _sign(L);
-        if (mask & 1 == 1) sig[mask % 65] = ~sig[mask % 65];
+        bytes32[66] memory sig = _sign(L);
+        if (mask & 1 == 1) sig[mask % 66] = ~sig[mask % 66];
         assertEq(_verify(s, sig), ReferenceXMSS.verify(s, helloHash, sig));
     }
 
     /// Corrupt any subset of {signature elements, auth path levels, leafIndex, root, seed, leaf}: valid iff none.
     function testFuzz_partiallyValid(uint256 L, uint256 mask) public view {
         L = bound(L, 0, 15);
-        mask &= (uint256(1) << 73) - 1;
+        mask &= (uint256(1) << 74) - 1;
         XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(L);
-        bytes32[65] memory sig = _sign(L);
-        for (uint256 i; i < 65; i++) {
+        bytes32[66] memory sig = _sign(L);
+        for (uint256 i; i < 66; i++) {
             if ((mask >> i) & 1 == 1) sig[i] = ~sig[i];
         }
         for (uint256 k; k < 4; k++) {
-            if ((mask >> (65 + k)) & 1 == 1) s.authPath[k] = ~s.authPath[k];
+            if ((mask >> (66 + k)) & 1 == 1) s.authPath[k] = ~s.authPath[k];
         }
-        if ((mask >> 69) & 1 == 1) s.leafIndex ^= 1;
-        if ((mask >> 70) & 1 == 1) s.root = ~s.root;
-        if ((mask >> 71) & 1 == 1) s.publicSeed = ~s.publicSeed;
-        if ((mask >> 72) & 1 == 1) s.compressedSigningPublicKey = ~s.compressedSigningPublicKey;
+        if ((mask >> 70) & 1 == 1) s.leafIndex ^= 1;
+        if ((mask >> 71) & 1 == 1) s.root = ~s.root;
+        if ((mask >> 72) & 1 == 1) s.publicSeed = ~s.publicSeed;
+        if ((mask >> 73) & 1 == 1) s.compressedSigningPublicKey = ~s.compressedSigningPublicKey;
 
         bool result = _verify(s, sig);
         assertEq(result, ReferenceXMSS.verify(s, helloHash, sig));
@@ -538,9 +566,9 @@ contract XMSSPlusWOTSPlusCTest is Test {
         }
     }
 
-    function _load65(bytes32[] memory arr, string memory name) internal pure returns (bytes32[65] memory out) {
-        require(arr.length == 65, string.concat(name, ": expected 65 elements"));
-        for (uint256 i; i < 65; i++) {
+    function _load66(bytes32[] memory arr, string memory name) internal pure returns (bytes32[66] memory out) {
+        require(arr.length == 66, string.concat(name, ": expected 66 elements"));
+        for (uint256 i; i < 66; i++) {
             out[i] = arr[i];
         }
     }

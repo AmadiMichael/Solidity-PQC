@@ -25,16 +25,24 @@ pragma solidity ^0.8.13;
 
 library WOTSPlusC {
     uint256 constant S = 600;
+    uint256 constant R_INDEX = 64;
+    uint256 constant COUNTER_INDEX = 65;
 
+    /// @dev The second to last index of the signature is R, random value for the signature.
     /// @dev The last index of the signature is the counter that worked.
-    function verify(bytes32 publicSeed, bytes32 publicKey, bytes32 messageHash, bytes32[65] memory signature)
-        internal
-        pure
-        returns (bool)
-    {
+    /// @dev The root and leafIndex should be 0 if WOTS+C is not being used in a tree.
+    function verify(
+        bytes32 publicSeed,
+        bytes32 root,
+        uint256 leafIndex,
+        bytes32 publicKey,
+        bytes32 messageHash,
+        bytes32[66] memory signature
+    ) internal pure returns (bool) {
         // Check valid signature.
         // Get hash.
-        bytes32 hash = keccak256(abi.encodePacked(publicSeed, uint256(0), uint256(0), messageHash, signature[64]));
+        bytes32 digest = keccak256(abi.encodePacked(signature[R_INDEX], root, leafIndex, messageHash));
+        bytes32 hash = keccak256(abi.encodePacked(publicSeed, publicKey, digest, signature[COUNTER_INDEX]));
         // Split into digits.
         uint256[] memory digits = new uint256[](64);
         uint256 sum;

@@ -4,7 +4,7 @@ Generates known-answer test vectors for src/WOTS+C.sol.
 
 Independent, dependency-free reference implementation of the WOTS+C variant in this repo:
 no checksum chains; instead the signer grinds a counter until the 64 digits of a
-seed-bound message digest sum to exactly S.
+key- and message-bound hash sum to exactly S.
 
 Scheme (w = 16, 64 chains, S = 600):
   - F(seed, i, s, x)  = keccak256(seed || uint256(i) || uint256(s) || x)   (same tweakable hash as WOTS+)
@@ -12,14 +12,17 @@ Scheme (w = 16, 64 chains, S = 600):
   - sk[i]             = keccak256(privateSeed || uint256(i))
   - top[i]            = F-chain of sk[i] through steps 0..14 (i < 64)
   - publicKey         = compressed tops: acc = top[0]; acc = keccak256(acc || top[i]) for i = 1..63
-                        (verify takes publicSeed and this single bytes32)
-  - counter           = bytes32, big-endian uint256 (signature[64])
-  - digest            = keccak256(publicSeed || uint256(0) || uint256(0) || messageHash || counter)
-  - digits            = 64 nibbles of digest, most-significant nibble first
+  - signature         = 64 chain values || R || counter            (bytes32[66])
+                        R = per-signature randomness (here: keccak256("R" || message || tag), deterministic)
+                        counter = big-endian uint256 as bytes32
+  - digest            = keccak256(R || root || leafIndex || messageHash)
+                        (root = leafIndex = 0 when WOTS+C is used on its own, outside a tree)
+  - hash              = keccak256(publicSeed || publicKey || digest || counter)
+  - digits            = 64 nibbles of hash, most-significant nibble first
   - valid iff sum(digits) == S and compress(F-chain of sig[i] through steps digits[i]..14) == publicKey
   - signer: smallest counter >= 0 with sum(digits) == S; sig[i] = F-chain of sk[i] through steps 0..digits[i]-1
 
-Grinding needs ~19k digests per signature (P(sum = 600) ~ 5.2e-5), so this script uses all CPU cores.
+Grinding needs ~19k hashes per signature (P(sum = 600) ~ 5.2e-5), so this script uses all CPU cores.
 
 Usage:  python3 test/vectors/gen_wotsplusc_vectors.py > test/vectors/wotsplusc.json
 """
@@ -35,6 +38,7 @@ from gen_lamport_vectors import keccak256, u256, hx  # noqa: E402
 S = 600
 MAX = 15
 LEN = 64
+ZERO = b"\x00" * 32
 
 
 def F(seed, i, s, x):
@@ -62,36 +66,56 @@ def keygen(private_seed, public_seed):
     return sk, tops, (public_seed, compress(tops))
 
 
-def digest(seed, mh, ctr, bind_seed=True):
-    prefix = seed if bind_seed else b""
-    return keccak256(prefix + u256(0) + u256(0) + mh + ctr)
+def msg_digest(R, root, leaf_index, mh, variant="correct"):
+    if variant == "digestNoRootIdx":
+        return keccak256(R + mh)
+    if variant == "digestNoR":
+        return keccak256(root + leaf_index + mh)
+    return keccak256(R + root + leaf_index + mh)
 
 
-def digits_of(dg):
-    v = int.from_bytes(dg, "big")
+def chain_hash(seed, pk, dg, ctr, variant="correct"):
+    if variant == "hashNoSeed":
+        return keccak256(pk + dg + ctr)
+    if variant == "hashNoPk":
+        return keccak256(seed + dg + ctr)
+    return keccak256(seed + pk + dg + ctr)
+
+
+def digits_of(h):
+    v = int.from_bytes(h, "big")
     return [(v >> (4 * (LEN - 1 - i))) & 15 for i in range(LEN)]
 
 
+def digits_for(seed, pk, R, root, idx, mh, ctr, variant="correct"):
+    return digits_of(chain_hash(seed, pk, msg_digest(R, root, idx, mh, variant), ctr, variant))
+
+
 def grind(args):
-    """Smallest counter >= start whose digest digits sum to target."""
-    seed, mh, target, start, bind_seed = args
+    """Smallest counter >= start whose digits sum to target."""
+    seed, pk, R, root, idx, mh, target, start, variant = args
+    dg = msg_digest(R, root, idx, mh, variant)
     c = start
     while True:
-        if sum(digits_of(digest(seed, mh, u256(c), bind_seed))) == target:
+        if sum(digits_of(chain_hash(seed, pk, dg, u256(c), variant))) == target:
             return c
         c += 1
 
 
-def sign_digits(sk, seed, d, ctr, **kw):
-    return [chain(seed, sk[i], i, 0, d[i], **kw) for i in range(LEN)] + [ctr]
+def sign_digits(sk, seed, d, R, ctr, **kw):
+    return [chain(seed, sk[i], i, 0, d[i], **kw) for i in range(LEN)] + [R, ctr]
 
 
-def verify(key, mh, sig):
-    seed, root = key
-    d = digits_of(digest(seed, mh, sig[64]))
+def verify(key, root, idx, mh, sig):
+    seed, pk = key
+    d = digits_for(seed, pk, sig[64], root, idx, mh, sig[65])
     if sum(d) != S:
         return False
-    return compress([chain(seed, sig[i], i, d[i], MAX - d[i]) for i in range(LEN)]) == root
+    return compress([chain(seed, sig[i], i, d[i], MAX - d[i]) for i in range(LEN)]) == pk
+
+
+def make_R(message, tag=b""):
+    return keccak256(b"R" + message + tag)
 
 
 def main():
@@ -102,68 +126,79 @@ def main():
     _, _, keyA2 = keygen(b"sol-pqc wotsplusc KAT private seed A", seedB)
     skSame = [keccak256(b"one secret for every chain")] * LEN
     topsSame = [chain(seedA, skSame[i], i, 0, MAX) for i in range(LEN)]
+    keySame = (seedA, compress(topsSame))
     keys = {
         "A": keyA,
         "B": keyB,
         "A2": keyA2,
-        "Same": (seedA, compress(topsSame)),
-        # Key A's compressed key paired with the wrong public seed.
+        "Same": keySame,
         "AwrongSeed": (seedB, keyA[1]),
-        # Key A's tops compressed differently: flat hash of all tops, and fold in reverse order.
         "AflatHash": (seedA, keccak256(b"".join(topsA))),
         "AreversedFold": (seedA, compress(list(reversed(topsA)))),
-        # Key A's tops with two adjacent tops swapped before folding.
         "AswappedTops": (seedA, compress(topsA[:1] + [topsA[2], topsA[1]] + topsA[3:])),
     }
-
-    # ----- Every grind this script needs, run in parallel. ------------------
-    valid_msgs = [
-        ("A", "empty message", b""),
-        ("A", "hello world", b"hello world"),
-        ("A", "single zero byte", b"\x00"),
-        ("A", "multi-block message (300 bytes)", bytes(range(256)) + b"wotsplusc" * 4 + b"xxxxxxxx"),
-        ("A", "utf-8 message", "constant-sum ✓ σ".encode()),
-        ("B", "key B message", b"key B message"),
-        ("A2", "same secrets as A, other public seed", b"same secrets, other seed"),
-        ("Same", "all 64 secrets identical", b"identical secrets"),
-    ]
-    valid_raw = [
-        ("all-zero message hash", b"\x00" * 32),
-        ("all-0xff message hash", b"\xff" * 32),
-    ]
-    seed_of = {"A": seedA, "B": seedB, "A2": seedB, "Same": seedA}
     sk_of = {"A": skA, "B": skB, "A2": skA, "Same": skSame}
 
+    TREE_ROOT = keccak256(b"some XMSS root")
+    TREE_IDX = u256(5)
+
+    # (vector name, key, message or raw hash, R tag, root, leafIndex)
+    valid_specs = [
+        ("valid/keyA/empty message", "A", b"", b"", ZERO, ZERO),
+        ("valid/keyA/hello world", "A", b"hello world", b"", ZERO, ZERO),
+        ("valid/keyA/single zero byte", "A", b"\x00", b"", ZERO, ZERO),
+        ("valid/keyA/multi-block message (300 bytes)", "A", bytes(range(256)) + b"wotsplusc" * 4 + b"xxxxxxxx", b"", ZERO, ZERO),
+        ("valid/keyA/utf-8 message", "A", "constant-sum ✓ σ".encode(), b"", ZERO, ZERO),
+        ("valid/keyA/hello world, different R", "A", b"hello world", b"second", ZERO, ZERO),
+        ("valid/keyA/hello world, in a tree (root set, leafIndex 5)", "A", b"hello world", b"", TREE_ROOT, TREE_IDX),
+        ("valid/keyA/hello world, leafIndex 0xff..ff", "A", b"hello world", b"", TREE_ROOT, b"\xff" * 32),
+        ("valid/keyB/key B message", "B", b"key B message", b"", ZERO, ZERO),
+        ("valid/keyA2/same secrets as A, other public seed", "A2", b"same secrets, other seed", b"", ZERO, ZERO),
+        ("valid/keySame/all 64 secrets identical", "Same", b"identical secrets", b"", ZERO, ZERO),
+    ]
+    raw_specs = [
+        ("valid/keyA/all-zero message hash", ZERO),
+        ("valid/keyA/all-0xff message hash", b"\xff" * 32),
+    ]
+
     h1 = keccak256(b"hello world")
+    R1 = make_R(b"hello world")
     h2 = keccak256(b"forged target")
+    R2 = make_R(b"forged target")
+
     jobs = {}
-    for key, name, m in valid_msgs:
-        jobs[("valid", name)] = (seed_of[key], keccak256(m), S, 0, True)
-    for name, mh in valid_raw:
-        jobs[("valid", name)] = (seedA, mh, S, 0, True)
-    jobs["h2"] = (seedA, h2, S, 0, True)
-    jobs["sum599"] = (seedA, h1, S - 1, 0, True)
-    jobs["sum601"] = (seedA, h1, S + 1, 0, True)
-    jobs["sum480"] = (seedA, h1, 480, 0, True)
-    jobs["noSeed"] = (seedA, h1, S, 0, False)
+    for name, k, m, tag, root, idx in valid_specs:
+        seed, pk = keys[k]
+        jobs[name] = (seed, pk, make_R(m, tag), root, idx, keccak256(m), S, 0, "correct")
+    for name, mh in raw_specs:
+        jobs[name] = (seedA, keyA[1], make_R(mh), ZERO, ZERO, mh, S, 0, "correct")
+    jobs["h2"] = (seedA, keyA[1], R2, ZERO, ZERO, h2, S, 0, "correct")
+    for t in (599, 601, 480):
+        jobs[f"sum{t}"] = (seedA, keyA[1], R1, ZERO, ZERO, h1, t, 0, "correct")
+    for variant in ("hashNoSeed", "hashNoPk", "digestNoRootIdx", "digestNoR"):
+        root, idx = (TREE_ROOT, TREE_IDX)
+        jobs[variant] = (seedA, keyA[1], R1, root, idx, h1, S, 0, variant)
 
     with Pool() as pool:
-        results = dict(zip(jobs, pool.map(grind, list(jobs.values()))))
-        # A second, non-minimal valid counter for "hello world".
-        c1 = results[("valid", "hello world")]
-        results["h1second"] = pool.apply(grind, ((seedA, h1, S, c1 + 1, True),))
+        ctr = dict(zip(jobs, pool.map(grind, list(jobs.values()))))
+        c1 = ctr["valid/keyA/hello world"]
+        ctr["h1second"] = pool.apply(grind, ((seedA, keyA[1], R1, ZERO, ZERO, h1, S, c1 + 1, "correct"),))
 
     vectors = []
 
-    def add(name, key, mh, sig, valid, message=None):
-        assert verify(keys[key], mh, sig) == valid, f"reference self-check failed: {name}"
-        d = digits_of(digest(keys[key][0], mh, sig[64]))
+    def add(name, key, root, idx, mh, sig, valid, message=None):
+        assert verify(keys[key], root, idx, mh, sig) == valid, f"reference self-check failed: {name}"
+        seed, pk = keys[key]
+        d = digits_for(seed, pk, sig[64], root, idx, mh, sig[65])
         vectors.append({
             "name": name,
             "key": "key" + key,
+            "root": hx(root),
+            "leafIndex": hx(idx),
             "messageHash": hx(mh),
             "signature": [hx(s) for s in sig],
-            "counter": int.from_bytes(sig[64], "big"),
+            "R": hx(sig[64]),
+            "counter": int.from_bytes(sig[65], "big"),
             "valid": valid,
             "hasMessage": message is not None,
             "message": hx(message if message is not None else b""),
@@ -171,99 +206,121 @@ def main():
             "digitSum": sum(d),
         })
 
-    def honest(sk, seed, mh, c):
-        ctr = u256(c)
-        return sign_digits(sk, seed, digits_of(digest(seed, mh, ctr)), ctr)
+    def honest(k, R, root, idx, mh, c, variant="correct"):
+        seed, pk = keys[k]
+        d = digits_for(seed, pk, R, root, idx, mh, u256(c), variant)
+        return sign_digits(sk_of[k], seed, d, R, u256(c))
 
     # ----- Valid. ------------------------------------------------------------
-    for key, name, m in valid_msgs:
+    for name, k, m, tag, root, idx in valid_specs:
         mh = keccak256(m)
-        add(f"valid/key{key}/{name}", key, mh,
-            honest(sk_of[key], seed_of[key], mh, results[("valid", name)]), True, m)
-    for name, mh in valid_raw:
-        add(f"valid/keyA/{name}", "A", mh, honest(skA, seedA, mh, results[("valid", name)]), True)
-    add("valid/keyA/hello world, second (non-minimal) valid counter", "A", h1,
-        honest(skA, seedA, h1, results["h1second"]), True, b"hello world")
+        add(name, k, root, idx, mh, honest(k, make_R(m, tag), root, idx, mh, ctr[name]), True, m)
+    for name, mh in raw_specs:
+        add(name, "A", ZERO, ZERO, mh, honest("A", make_R(mh), ZERO, ZERO, mh, ctr[name]), True)
+    add("valid/keyA/hello world, second (non-minimal) valid counter", "A", ZERO, ZERO, h1,
+        honest("A", R1, ZERO, ZERO, h1, ctr["h1second"]), True, b"hello world")
 
     # ----- Invalid. ----------------------------------------------------------
-    c1 = results[("valid", "hello world")]
-    good = honest(skA, seedA, h1, c1)
-    d1 = digits_of(digest(seedA, h1, u256(c1)))
+    c1 = ctr["valid/keyA/hello world"]
+    good = honest("A", R1, ZERO, ZERO, h1, c1)
+    d1 = digits_for(seedA, keyA[1], R1, ZERO, ZERO, h1, u256(c1))
 
-    # Sum check: chains are honest for the digest's digits, but the digit sum is not S.
-    for tag, target in (("sum599", 599), ("sum601", 601), ("sum480", 480)):
-        add(f"invalid/honest chains, digit sum {target} != {S}", "A", h1,
-            honest(skA, seedA, h1, results[tag]), False)
+    # Sum check.
+    for t in (599, 601, 480):
+        add(f"invalid/honest chains, digit sum {t} != {S}", "A", ZERO, ZERO, h1, honest("A", R1, ZERO, ZERO, h1, ctr[f"sum{t}"]), False)
 
     # Counter binding.
     for delta in (1, 2):
         bad = list(good)
-        bad[64] = u256(c1 + delta)
-        add(f"invalid/counter + {delta}", "A", h1, bad, False)
-    c2 = results["h2"]
+        bad[65] = u256(c1 + delta)
+        add(f"invalid/counter + {delta}", "A", ZERO, ZERO, h1, bad, False)
     bad = list(good)
-    bad[64] = u256(c2)
-    add("invalid/counter of another message", "A", h1, bad, False)
+    bad[65] = u256(ctr["h2"])
+    add("invalid/counter of another message", "A", ZERO, ZERO, h1, bad, False)
 
-    # Digest must bind the public seed.
-    cn = results["noSeed"]
-    dn = digits_of(digest(seedA, h1, u256(cn), bind_seed=False))
-    add("invalid/digest computed without public seed", "A", h1, sign_digits(skA, seedA, dn, u256(cn)), False)
+    # R binding.
+    bad = list(good)
+    bad[64] = make_R(b"hello world", b"other")
+    add("invalid/R replaced (counter kept)", "A", ZERO, ZERO, h1, bad, False)
+    bad = list(good)
+    bad[64], bad[65] = bad[65], bad[64]
+    add("invalid/R and counter swapped", "A", ZERO, ZERO, h1, bad, False)
+
+    # Root / leafIndex binding.
+    add("invalid/standalone signature checked with a root", "A", TREE_ROOT, ZERO, h1, good, False)
+    add("invalid/standalone signature checked with leafIndex 1", "A", ZERO, u256(1), h1, good, False)
+    tree_name = "valid/keyA/hello world, in a tree (root set, leafIndex 5)"
+    tree_sig = honest("A", R1, TREE_ROOT, TREE_IDX, h1, ctr[tree_name])
+    add("invalid/tree signature checked standalone (root = leafIndex = 0)", "A", ZERO, ZERO, h1, tree_sig, False)
+    add("invalid/tree signature checked with leafIndex 6", "A", TREE_ROOT, u256(6), h1, tree_sig, False)
+    add("invalid/tree signature checked with another root", "A", keccak256(b"another root"), TREE_IDX, h1, tree_sig, False)
+
+    # Hash / digest encoding: honest chains for digits from a mis-encoded hash (ground so the sum is S).
+    for variant, desc in (
+        ("hashNoSeed", "hash without public seed"),
+        ("hashNoPk", "hash without public key"),
+        ("digestNoRootIdx", "digest without root and leafIndex"),
+        ("digestNoR", "digest without R"),
+    ):
+        add(f"invalid/{desc}", "A", TREE_ROOT, TREE_IDX, h1, honest("A", R1, TREE_ROOT, TREE_IDX, h1, ctr[variant], variant), False)
 
     # Message binding.
     for bit in (0, 255):
         mh = (int.from_bytes(h1, "big") ^ (1 << bit)).to_bytes(32, "big")
-        add(f"invalid/message hash bit {bit} flipped", "A", mh, good, False)
-    add("invalid/signed with other key", "A", h1, honest(skB, seedA, h1, c1), False)
+        add(f"invalid/message hash bit {bit} flipped", "A", ZERO, ZERO, mh, good, False)
+    bad = sign_digits(skB, seedA, d1, R1, u256(c1))
+    add("invalid/signed with other key", "A", ZERO, ZERO, h1, bad, False)
 
-    # Forward forgery: valid (h2, c2) also sums to S, so it must have some digit below h1's.
-    d2 = digits_of(digest(seedA, h2, u256(c2)))
+    # Forward forgery.
+    c2 = ctr["h2"]
+    d2 = digits_for(seedA, keyA[1], R2, ZERO, ZERO, h2, u256(c2))
     assert any(b < a for a, b in zip(d1, d2))
     forged = [chain(seedA, good[i], i, d1[i], d2[i] - d1[i]) if d2[i] >= d1[i] else good[i] for i in range(LEN)]
-    add("invalid/forward forgery towards another valid (message, counter)", "A", h2, forged + [u256(c2)], False)
+    add("invalid/forward forgery towards another valid (message, R, counter)", "A", ZERO, ZERO, h2, forged + [R2, u256(c2)], False)
 
     # Compressed public key binding.
-    add("invalid/public seed replaced (compressed key unchanged)", "AwrongSeed", h1, good, False)
-    add("invalid/key compressed as flat hash of all tops", "AflatHash", h1, good, False)
-    add("invalid/key compressed by folding tops in reverse", "AreversedFold", h1, good, False)
-    add("invalid/key compressed with tops 1 and 2 swapped", "AswappedTops", h1, good, False)
+    add("invalid/public seed replaced (compressed key unchanged)", "AwrongSeed", ZERO, ZERO, h1, good, False)
+    add("invalid/key compressed as flat hash of all tops", "AflatHash", ZERO, ZERO, h1, good, False)
+    add("invalid/key compressed by folding tops in reverse", "AreversedFold", ZERO, ZERO, h1, good, False)
+    add("invalid/key compressed with tops 1 and 2 swapped", "AswappedTops", ZERO, ZERO, h1, good, False)
 
     # WOTS+ tweak binding.
-    add("invalid/chains under other public seed", "A", h1, sign_digits(skA, seedB, d1, u256(c1)), False)
-    add("invalid/plain keccak chains (no tweak)", "A", h1,
-        [chain_plain(skA[i], d1[i]) for i in range(LEN)] + [u256(c1)], False)
-    add("invalid/step indices shifted by +1", "A", h1, sign_digits(skA, seedA, d1, u256(c1), step_offset=1), False)
-    add("invalid/chain index i+1 used for chain i", "A", h1,
-        [chain(seedA, skA[i], i, 0, d1[i], chain_index=i + 1) for i in range(LEN)] + [u256(c1)], False)
+    add("invalid/chains under other public seed", "A", ZERO, ZERO, h1, sign_digits(skA, seedB, d1, R1, u256(c1)), False)
+    add("invalid/plain keccak chains (no tweak)", "A", ZERO, ZERO, h1,
+        [chain_plain(skA[i], d1[i]) for i in range(LEN)] + [R1, u256(c1)], False)
+    add("invalid/step indices shifted by +1", "A", ZERO, ZERO, h1, sign_digits(skA, seedA, d1, R1, u256(c1), step_offset=1), False)
+    add("invalid/chain index i+1 used for chain i", "A", ZERO, ZERO, h1,
+        [chain(seedA, skA[i], i, 0, d1[i], chain_index=i + 1) for i in range(LEN)] + [R1, u256(c1)], False)
 
     hs = keccak256(b"identical secrets")
-    cs = results[("valid", "all 64 secrets identical")]
-    sigSame = honest(skSame, seedA, hs, cs)
-    ds = digits_of(digest(seedA, hs, u256(cs)))
+    sname = "valid/keySame/all 64 secrets identical"
+    Rs = make_R(b"identical secrets")
+    sigSame = honest("Same", Rs, ZERO, ZERO, hs, ctr[sname])
+    ds = digits_for(seedA, keySame[1], Rs, ZERO, ZERO, hs, u256(ctr[sname]))
     a, b = next((a, b) for a in range(LEN) for b in range(a + 1, LEN) if ds[a] == ds[b] and ds[a] != 0)
     sw = list(sigSame)
     sw[a], sw[b] = sw[b], sw[a]
-    add(f"invalid/keySame: chains {a} and {b} (same digit) swapped", "Same", hs, sw, False)
+    add(f"invalid/keySame: chains {a} and {b} (same digit) swapped", "Same", ZERO, ZERO, hs, sw, False)
 
     # Chain manipulation.
     i = next(i for i in range(LEN) if d1[i] < MAX)
     bad = list(good)
     bad[i] = F(seedA, i, d1[i], bad[i])
-    add(f"invalid/chain {i} advanced one step", "A", h1, bad, False)
+    add(f"invalid/chain {i} advanced one step", "A", ZERO, ZERO, h1, bad, False)
     i = next(i for i in range(LEN) if d1[i] > 0)
     bad = list(good)
     bad[i] = chain(seedA, skA[i], i, 0, d1[i] - 1)
-    add(f"invalid/chain {i} one step short", "A", h1, bad, False)
+    add(f"invalid/chain {i} one step short", "A", ZERO, ZERO, h1, bad, False)
     for i in (0, 31, 63):
         bad = list(good)
         bad[i] = bytes(x ^ y for x, y in zip(bad[i], b"\x00" * 31 + b"\x01"))
-        add(f"invalid/element {i} corrupted", "A", h1, bad, False)
+        add(f"invalid/element {i} corrupted", "A", ZERO, ZERO, h1, bad, False)
     i = next(i for i in range(LEN) if d1[i] < MAX)
     bad = list(good)
     bad[i] = topsA[i]
-    add(f"invalid/public key top used as element {i}", "A", h1, bad, False)
-    add("invalid/chain elements reversed", "A", h1, list(reversed(good[:LEN])) + [good[64]], False)
-    add("invalid/all-zero chain elements", "A", h1, [b"\x00" * 32] * LEN + [good[64]], False)
+    add(f"invalid/public key top used as element {i}", "A", ZERO, ZERO, h1, bad, False)
+    add("invalid/chain elements reversed", "A", ZERO, ZERO, h1, list(reversed(good[:LEN])) + good[LEN:], False)
+    add("invalid/all-zero chain elements", "A", ZERO, ZERO, h1, [ZERO] * LEN + good[LEN:], False)
 
     out = {
         "S": S,

@@ -36,8 +36,9 @@ library XMSSPlusWOTSPlusC {
         bytes32[H] authPath;
     }
 
+    /// @dev The second to last index of the signature is R, random value for the signature.
     /// @dev The last index of the signature is the counter that worked.
-    function verify(SigningPublicKeyInfo memory s, bytes32 messageHash, bytes32[65] memory signature)
+    function verify(SigningPublicKeyInfo memory s, bytes32 messageHash, bytes32[66] memory signature)
         internal
         pure
         returns (bool)
@@ -48,7 +49,7 @@ library XMSSPlusWOTSPlusC {
         if (!isSubPublicKey) return false;
 
         // Verify the WOTS+C signature.
-        return WOTSPlusC.verify(s.publicSeed, s.compressedSigningPublicKey, messageHash, signature);
+        return WOTSPlusC.verify(s.publicSeed, s.root, s.leafIndex, s.compressedSigningPublicKey, messageHash, signature);
     }
 
     /// @dev The encoding of a leaf is keccak(publicSeed, parentHeight, parentIdx, l, r).
