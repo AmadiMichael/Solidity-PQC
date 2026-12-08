@@ -8,7 +8,7 @@ Some Post Quantum Cryptography for learning purposes. Tests and test vectors wer
 - [x] Plain WOTS
 - [x] WOTS+
 - [x] WOTS+C
-- [ ] XMSS
+- [x] XMSS
 - [ ] Hypertree
 - [ ] FORS
 - [ ] FORS+C
