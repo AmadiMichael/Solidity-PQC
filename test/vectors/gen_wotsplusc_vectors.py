@@ -7,10 +7,12 @@ no checksum chains; instead the signer grinds a counter until the 64 digits of a
 key- and message-bound hash sum to exactly S.
 
 Scheme (w = 16, 64 chains, S = 600):
-  - F(seed, i, s, x)  = keccak256(seed || uint256(i) || uint256(s) || x)   (same tweakable hash as WOTS+)
-                        i = chain index, s = absolute step (the hash taking position s -> s + 1)
+  - F(seed, L, i, s, x) = keccak256(seed || uint256(L) || uint256(i) || uint256(s) || x)
+                        L = leafIndex (0 outside a tree), i = chain index,
+                        s = absolute step (the hash taking position s -> s + 1)
   - sk[i]             = keccak256(privateSeed || uint256(i))
-  - top[i]            = F-chain of sk[i] through steps 0..14 (i < 64)
+  - top[i]            = F-chain of sk[i] through steps 0..14 (i < 64), with the key's leafIndex
+                        (so the same secrets give a different public key at every leafIndex)
   - publicKey         = compressed tops: acc = top[0]; acc = keccak256(acc || top[i]) for i = 1..63
   - signature         = 64 chain values || R || counter            (bytes32[66])
                         R = per-signature randomness (here: keccak256("R" || message || tag), deterministic)
@@ -41,14 +43,16 @@ LEN = 64
 ZERO = b"\x00" * 32
 
 
-def F(seed, i, s, x):
-    return keccak256(seed + u256(i) + u256(s) + x)
+def F(seed, i, s, x, leaf=0, no_leaf=False):
+    if no_leaf:  # old encoding, for an invalid vector
+        return keccak256(seed + u256(i) + u256(s) + x)
+    return keccak256(seed + u256(leaf) + u256(i) + u256(s) + x)
 
 
-def chain(seed, x, i, start, steps, step_offset=0, chain_index=None):
+def chain(seed, x, i, start, steps, step_offset=0, chain_index=None, leaf=0, no_leaf=False):
     ci = i if chain_index is None else chain_index
     for s in range(start, start + steps):
-        x = F(seed, ci, s + step_offset, x)
+        x = F(seed, ci, s + step_offset, x, leaf, no_leaf)
     return x
 
 
@@ -59,10 +63,10 @@ def compress(tops):
     return acc
 
 
-def keygen(private_seed, public_seed):
-    """Returns (sk, tops, (publicSeed, compressedPublicKey))."""
+def keygen(private_seed, public_seed, leaf=0):
+    """Returns (sk, tops, (publicSeed, compressedPublicKey)) for the key used at `leaf` (leafIndex)."""
     sk = [keccak256(private_seed + u256(i)) for i in range(LEN)]
-    tops = [chain(public_seed, sk[i], i, 0, MAX) for i in range(LEN)]
+    tops = [chain(public_seed, sk[i], i, 0, MAX, leaf=leaf) for i in range(LEN)]
     return sk, tops, (public_seed, compress(tops))
 
 
@@ -108,10 +112,11 @@ def sign_digits(sk, seed, d, R, ctr, **kw):
 
 def verify(key, root, idx, mh, sig):
     seed, pk = key
+    leaf = int.from_bytes(idx, "big")
     d = digits_for(seed, pk, sig[64], root, idx, mh, sig[65])
     if sum(d) != S:
         return False
-    return compress([chain(seed, sig[i], i, d[i], MAX - d[i]) for i in range(LEN)]) == pk
+    return compress([chain(seed, sig[i], i, d[i], MAX - d[i], leaf=leaf) for i in range(LEN)]) == pk
 
 
 def make_R(message, tag=b""):
@@ -124,6 +129,8 @@ def main():
     skA, topsA, keyA = keygen(b"sol-pqc wotsplusc KAT private seed A", seedA)
     skB, _, keyB = keygen(b"sol-pqc wotsplusc KAT private seed B", seedB)
     _, _, keyA2 = keygen(b"sol-pqc wotsplusc KAT private seed A", seedB)
+    _, _, keyA5 = keygen(b"sol-pqc wotsplusc KAT private seed A", seedA, leaf=5)
+    _, _, keyAmax = keygen(b"sol-pqc wotsplusc KAT private seed A", seedA, leaf=(1 << 256) - 1)
     skSame = [keccak256(b"one secret for every chain")] * LEN
     topsSame = [chain(seedA, skSame[i], i, 0, MAX) for i in range(LEN)]
     keySame = (seedA, compress(topsSame))
@@ -131,13 +138,16 @@ def main():
         "A": keyA,
         "B": keyB,
         "A2": keyA2,
+        # Key A's secrets used at leafIndex 5 / 2^256-1 (chain hashes bind the leafIndex).
+        "Aleaf5": keyA5,
+        "AleafMax": keyAmax,
         "Same": keySame,
         "AwrongSeed": (seedB, keyA[1]),
         "AflatHash": (seedA, keccak256(b"".join(topsA))),
         "AreversedFold": (seedA, compress(list(reversed(topsA)))),
         "AswappedTops": (seedA, compress(topsA[:1] + [topsA[2], topsA[1]] + topsA[3:])),
     }
-    sk_of = {"A": skA, "B": skB, "A2": skA, "Same": skSame}
+    sk_of = {"A": skA, "B": skB, "A2": skA, "Aleaf5": skA, "AleafMax": skA, "Same": skSame}
 
     TREE_ROOT = keccak256(b"some XMSS root")
     TREE_IDX = u256(5)
@@ -150,8 +160,8 @@ def main():
         ("valid/keyA/multi-block message (300 bytes)", "A", bytes(range(256)) + b"wotsplusc" * 4 + b"xxxxxxxx", b"", ZERO, ZERO),
         ("valid/keyA/utf-8 message", "A", "constant-sum ✓ σ".encode(), b"", ZERO, ZERO),
         ("valid/keyA/hello world, different R", "A", b"hello world", b"second", ZERO, ZERO),
-        ("valid/keyA/hello world, in a tree (root set, leafIndex 5)", "A", b"hello world", b"", TREE_ROOT, TREE_IDX),
-        ("valid/keyA/hello world, leafIndex 0xff..ff", "A", b"hello world", b"", TREE_ROOT, b"\xff" * 32),
+        ("valid/keyAleaf5/hello world, in a tree (root set, leafIndex 5)", "Aleaf5", b"hello world", b"", TREE_ROOT, TREE_IDX),
+        ("valid/keyAleafMax/hello world, leafIndex 0xff..ff", "AleafMax", b"hello world", b"", TREE_ROOT, b"\xff" * 32),
         ("valid/keyB/key B message", "B", b"key B message", b"", ZERO, ZERO),
         ("valid/keyA2/same secrets as A, other public seed", "A2", b"same secrets, other seed", b"", ZERO, ZERO),
         ("valid/keySame/all 64 secrets identical", "Same", b"identical secrets", b"", ZERO, ZERO),
@@ -176,8 +186,7 @@ def main():
     for t in (599, 601, 480):
         jobs[f"sum{t}"] = (seedA, keyA[1], R1, ZERO, ZERO, h1, t, 0, "correct")
     for variant in ("hashNoSeed", "hashNoPk", "digestNoRootIdx", "digestNoR"):
-        root, idx = (TREE_ROOT, TREE_IDX)
-        jobs[variant] = (seedA, keyA[1], R1, root, idx, h1, S, 0, variant)
+        jobs[variant] = (seedA, keyA5[1], R1, TREE_ROOT, TREE_IDX, h1, S, 0, variant)
 
     with Pool() as pool:
         ctr = dict(zip(jobs, pool.map(grind, list(jobs.values()))))
@@ -209,7 +218,7 @@ def main():
     def honest(k, R, root, idx, mh, c, variant="correct"):
         seed, pk = keys[k]
         d = digits_for(seed, pk, R, root, idx, mh, u256(c), variant)
-        return sign_digits(sk_of[k], seed, d, R, u256(c))
+        return sign_digits(sk_of[k], seed, d, R, u256(c), leaf=int.from_bytes(idx, "big"))
 
     # ----- Valid. ------------------------------------------------------------
     for name, k, m, tag, root, idx in valid_specs:
@@ -249,11 +258,21 @@ def main():
     # Root / leafIndex binding.
     add("invalid/standalone signature checked with a root", "A", TREE_ROOT, ZERO, h1, good, False)
     add("invalid/standalone signature checked with leafIndex 1", "A", ZERO, u256(1), h1, good, False)
-    tree_name = "valid/keyA/hello world, in a tree (root set, leafIndex 5)"
-    tree_sig = honest("A", R1, TREE_ROOT, TREE_IDX, h1, ctr[tree_name])
-    add("invalid/tree signature checked standalone (root = leafIndex = 0)", "A", ZERO, ZERO, h1, tree_sig, False)
-    add("invalid/tree signature checked with leafIndex 6", "A", TREE_ROOT, u256(6), h1, tree_sig, False)
-    add("invalid/tree signature checked with another root", "A", keccak256(b"another root"), TREE_IDX, h1, tree_sig, False)
+    tree_name = "valid/keyAleaf5/hello world, in a tree (root set, leafIndex 5)"
+    tree_sig = honest("Aleaf5", R1, TREE_ROOT, TREE_IDX, h1, ctr[tree_name])
+    add("invalid/tree signature checked standalone (root = leafIndex = 0)", "Aleaf5", ZERO, ZERO, h1, tree_sig, False)
+    add("invalid/tree signature checked with leafIndex 6", "Aleaf5", TREE_ROOT, u256(6), h1, tree_sig, False)
+    add("invalid/tree signature checked with another root", "Aleaf5", keccak256(b"another root"), TREE_IDX, h1, tree_sig, False)
+
+    # Chain hashes must bind the leafIndex: right digits for (root, leafIndex 5), but chains tweaked wrongly.
+    c5 = ctr[tree_name]
+    d5 = digits_for(seedA, keyA5[1], R1, TREE_ROOT, TREE_IDX, h1, u256(c5))
+    add("invalid/leafIndex-5 key: chains tweaked with leafIndex 0", "Aleaf5", TREE_ROOT, TREE_IDX, h1,
+        sign_digits(skA, seedA, d5, R1, u256(c5), leaf=0), False)
+    add("invalid/leafIndex-5 key: chains tweaked with leafIndex 6", "Aleaf5", TREE_ROOT, TREE_IDX, h1,
+        sign_digits(skA, seedA, d5, R1, u256(c5), leaf=6), False)
+    add("invalid/leafIndex-5 key: chains without leafIndex in the hash", "Aleaf5", TREE_ROOT, TREE_IDX, h1,
+        sign_digits(skA, seedA, d5, R1, u256(c5), no_leaf=True), False)
 
     # Hash / digest encoding: honest chains for digits from a mis-encoded hash (ground so the sum is S).
     for variant, desc in (
@@ -262,7 +281,7 @@ def main():
         ("digestNoRootIdx", "digest without root and leafIndex"),
         ("digestNoR", "digest without R"),
     ):
-        add(f"invalid/{desc}", "A", TREE_ROOT, TREE_IDX, h1, honest("A", R1, TREE_ROOT, TREE_IDX, h1, ctr[variant], variant), False)
+        add(f"invalid/{desc}", "Aleaf5", TREE_ROOT, TREE_IDX, h1, honest("Aleaf5", R1, TREE_ROOT, TREE_IDX, h1, ctr[variant], variant), False)
 
     # Message binding.
     for bit in (0, 255):

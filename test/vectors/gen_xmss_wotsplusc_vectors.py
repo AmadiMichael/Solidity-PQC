@@ -6,7 +6,8 @@ Independent reference implementation; WOTS+C pieces are reused from gen_wotsplus
 
 Scheme (H = 4, 16 leaves):
   - leaf L keypair      : sk[L][i] = keccak256(privateSeed || uint256(L) || uint256(i)), i < 64
-                          leaf[L]  = compressed WOTS+C public key of those secrets (all leaves share one publicSeed)
+                          leaf[L]  = compressed WOTS+C public key of those secrets, with leafIndex = L in
+                                     every chain hash (all leaves share one publicSeed)
   - tree                : node at height h (1..H), index j = keccak256(publicSeed || uint256(h) || uint256(j) || left || right)
                           where left/right are its children at height h - 1, index 2j / 2j + 1; root = public key
   - auth path           : authPath[k] = sibling of node (L >> k) at level k, bottom-up
@@ -42,7 +43,7 @@ def leaf_secrets(private_seed, L):
 
 def leaf_key(private_seed, seed, L):
     sk = leaf_secrets(private_seed, L)
-    tops = [chain(seed, sk[i], i, 0, MAX) for i in range(LEN)]
+    tops = [chain(seed, sk[i], i, 0, MAX, leaf=L) for i in range(LEN)]
     return sk, compress(tops)
 
 
@@ -143,7 +144,7 @@ def main():
         R = make_R(messages[name], u256(L))
         mh = keccak256(messages[name])
         d = digits_for(k.seed, k.leaves[L], R, root, idx, mh, u256(c))
-        return sign_digits(k.sks[L], k.seed, d, R, u256(c))
+        return sign_digits(k.sks[L], k.seed, d, R, u256(c), leaf=int.from_bytes(idx, "big"))
 
     vectors = []
 
@@ -248,7 +249,7 @@ def main():
     d = digits_for(A.seed, leaf, sig[64], A.root, u256(L), mh, sig[65])
     i = next(i for i in range(LEN) if d[i] < MAX)
     bad = list(sig)
-    bad[i] = chain(A.seed, bad[i], i, d[i], 1)
+    bad[i] = chain(A.seed, bad[i], i, d[i], 1, leaf=L)
     add(f"invalid/leaf 6: WOTS+C chain {i} advanced one step", A, leaf, L, path, mh, bad, False)
 
     out = {

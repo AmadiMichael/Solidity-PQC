@@ -5,8 +5,9 @@ import {Test} from "forge-std/Test.sol";
 import {WOTSPlusC} from "src/WOTS+C.sol";
 
 /// Test-side signer. Spec (w = 16, 64 chains, S = 600; see test/vectors/gen_wotsplusc_vectors.py):
-///   F(seed, i, s, x) = keccak256(abi.encodePacked(seed, uint256 i, uint256 s, x))   (absolute step s)
-///   sk[i] = keccak256(privateSeed || uint256(i));  top[i] = F-chain of sk[i], steps 0..14
+///   F(seed, L, i, s, x) = keccak256(abi.encodePacked(seed, uint256 L, uint256 i, uint256 s, x))
+///                         L = leafIndex (0 outside a tree), i = chain, s = absolute step
+///   sk[i] = keccak256(privateSeed || uint256(i));  top[i] = F-chain of sk[i], steps 0..14, at the key's leafIndex
 ///   publicKey = compressed tops: acc = top[0]; acc = keccak256(acc || top[i]) for i = 1..63
 ///   signature = 64 chain values || R || counter   (bytes32[66])
 ///   digest = keccak256(R || root || leafIndex || messageHash)       (root = leafIndex = 0 outside a tree)
@@ -27,13 +28,17 @@ library WOTSPlusCSigs {
         bytes32 messageHash;
     }
 
-    function F(bytes32 seed, uint256 i, uint256 s, bytes32 x) internal pure returns (bytes32) {
-        return keccak256(abi.encodePacked(seed, i, s, x));
+    function F(bytes32 seed, uint256 leaf, uint256 i, uint256 s, bytes32 x) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(seed, leaf, i, s, x));
     }
 
-    function chain(bytes32 seed, uint256 i, bytes32 x, uint256 start, uint256 steps) internal pure returns (bytes32) {
+    function chain(bytes32 seed, uint256 leaf, uint256 i, bytes32 x, uint256 start, uint256 steps)
+        internal
+        pure
+        returns (bytes32)
+    {
         for (uint256 s = start; s < start + steps; s++) {
-            x = F(seed, i, s, x);
+            x = F(seed, leaf, i, s, x);
         }
         return x;
     }
@@ -44,9 +49,9 @@ library WOTSPlusCSigs {
         }
     }
 
-    function toTops(bytes32[64] memory sk, bytes32 seed) internal pure returns (bytes32[64] memory tops) {
+    function toTops(bytes32[64] memory sk, bytes32 seed, uint256 leaf) internal pure returns (bytes32[64] memory tops) {
         for (uint256 i; i < LEN; i++) {
-            tops[i] = chain(seed, i, sk[i], 0, MAX);
+            tops[i] = chain(seed, leaf, i, sk[i], 0, MAX);
         }
     }
 
@@ -57,8 +62,8 @@ library WOTSPlusCSigs {
         }
     }
 
-    function toPublicKey(bytes32[64] memory sk, bytes32 seed) internal pure returns (bytes32) {
-        return compress(toTops(sk, seed));
+    function toPublicKey(bytes32[64] memory sk, bytes32 seed, uint256 leaf) internal pure returns (bytes32) {
+        return compress(toTops(sk, seed, leaf));
     }
 
     function digits(Ctx memory c, bytes32 counter) internal pure returns (uint256[64] memory d, uint256 sum) {
@@ -78,16 +83,26 @@ library WOTSPlusCSigs {
     {
         (uint256[64] memory d,) = digits(c, counter);
         for (uint256 i; i < LEN; i++) {
-            sig[i] = chain(c.seed, i, sk[i], 0, d[i]);
+            sig[i] = chain(c.seed, c.leafIndex, i, sk[i], 0, d[i]);
         }
         sig[64] = c.R;
         sig[65] = counter;
     }
 
     /// Smallest counter >= 0 whose digits sum to S (expensive: ~19k hashes on average).
+    /// Reuses one buffer for every try: EVM memory is never freed, so allocating per try runs out of gas.
     function grind(Ctx memory c) internal pure returns (bytes32) {
+        bytes32 digest = keccak256(abi.encodePacked(c.R, c.root, c.leafIndex, c.messageHash));
+        bytes memory buf = abi.encodePacked(c.seed, c.pk, digest, bytes32(0));
         for (uint256 n;; n++) {
-            (, uint256 sum) = digits(c, bytes32(n));
+            assembly {
+                mstore(add(buf, 128), n) // counter = last 32 of the 128 data bytes
+            }
+            uint256 v = uint256(keccak256(buf));
+            uint256 sum;
+            for (uint256 i; i < LEN; i++) {
+                sum += (v >> (4 * i)) & 15;
+            }
             if (sum == S) return bytes32(n);
         }
     }
@@ -107,7 +122,7 @@ library ReferenceWOTSPlusC {
         (uint256[64] memory d, uint256 sum) = WOTSPlusCSigs.digits(c, sig[65]);
         bytes32[64] memory tops;
         for (uint256 i; i < 64; i++) {
-            tops[i] = WOTSPlusCSigs.chain(seed, i, sig[i], d[i], 15 - d[i]);
+            tops[i] = WOTSPlusCSigs.chain(seed, leafIndex, i, sig[i], d[i], 15 - d[i]);
         }
         return sum == 600 && WOTSPlusCSigs.compress(tops) == pk;
     }
@@ -115,12 +130,14 @@ library ReferenceWOTSPlusC {
 
 contract WOTSPlusCTest is Test {
     string internal constant VECTORS_PATH = "test/vectors/wotsplusc.json";
-    uint256 internal constant EXPECTED_VECTOR_COUNT = 52;
+    uint256 internal constant EXPECTED_VECTOR_COUNT = 55;
 
     bytes32 internal seed;
     bytes32[64] internal sk;
     bytes32[64] internal tops;
     bytes32 internal pk;
+    /// Key A's secrets used at leafIndex 5: chain hashes bind the leafIndex, so it is a different public key.
+    bytes32 internal pk5;
 
     /// Valid standalone (root = leafIndex = 0) key A signatures from the vectors: grinding in fuzz runs is too slow.
     bytes32[] internal validHashes;
@@ -136,22 +153,24 @@ contract WOTSPlusCTest is Test {
     function setUp() public {
         seed = keccak256("sol-pqc wotsplusc KAT public seed A");
         sk = WOTSPlusCSigs.deriveSecrets("sol-pqc wotsplusc KAT private seed A");
-        tops = WOTSPlusCSigs.toTops(sk, seed);
+        tops = WOTSPlusCSigs.toTops(sk, seed, 0);
         pk = WOTSPlusCSigs.compress(tops);
+        pk5 = WOTSPlusCSigs.toPublicKey(sk, seed, 5);
 
         string memory json = vm.readFile(VECTORS_PATH);
         for (uint256 v; vm.keyExistsJson(json, _vecKey(v, "")); v++) {
             if (!vm.parseJsonBool(json, _vecKey(v, ".valid"))) continue;
-            if (keccak256(bytes(vm.parseJsonString(json, _vecKey(v, ".key")))) != keccak256("keyA")) continue;
+            bytes32 keyName = keccak256(bytes(vm.parseJsonString(json, _vecKey(v, ".key"))));
+            if (keyName != keccak256("keyA") && keyName != keccak256("keyAleaf5")) continue;
             bytes32 root = vm.parseJsonBytes32(json, _vecKey(v, ".root"));
             uint256 idx = uint256(vm.parseJsonBytes32(json, _vecKey(v, ".leafIndex")));
             bytes32 R = vm.parseJsonBytes32(json, _vecKey(v, ".R"));
             bytes32 counter = bytes32(vm.parseJsonUint(json, _vecKey(v, ".counter")));
-            if (root == bytes32(0) && idx == 0) {
+            if (keyName == keccak256("keyA") && root == bytes32(0) && idx == 0) {
                 validHashes.push(vm.parseJsonBytes32(json, _vecKey(v, ".messageHash")));
                 validRs.push(R);
                 validCounters.push(counter);
-            } else if (idx == 5) {
+            } else if (keyName == keccak256("keyAleaf5") && idx == 5) {
                 (treeRoot, treeIndex, treeR, treeCounter) = (root, idx, R, counter);
             }
         }
@@ -218,6 +237,7 @@ contract WOTSPlusCTest is Test {
         assertEq(vm.parseJsonUint(json, ".S"), WOTSPlusCSigs.S);
         assertEq(vm.parseJsonBytes32(json, ".keys.keyA.publicSeed"), seed, "keyA seed mismatch");
         assertEq(vm.parseJsonBytes32(json, ".keys.keyA.publicKey"), pk, "keyA compressed key mismatch");
+        assertEq(vm.parseJsonBytes32(json, ".keys.keyAleaf5.publicKey"), pk5, "keyA@leafIndex5 compressed key mismatch");
         bytes32[] memory topsJson = vm.parseJsonBytes32Array(json, ".keyATops");
         assertEq(topsJson.length, 64);
         for (uint256 i; i < 64; i++) {
@@ -256,19 +276,19 @@ contract WOTSPlusCTest is Test {
         assertGt(checked, 0);
     }
 
-    /// Solidity grinding finds the same (minimal) counter as the Python signer (vector 3: multi-block message).
+    /// Solidity grinding finds the same (minimal) counter as the Python signer (vector 0: empty message).
     function test_grind_matchesPython() public view {
         string memory json = vm.readFile(VECTORS_PATH);
         WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(
             seed,
             pk,
-            vm.parseJsonBytes32(json, _vecKey(3, ".R")),
+            vm.parseJsonBytes32(json, _vecKey(0, ".R")),
             bytes32(0),
             0,
-            vm.parseJsonBytes32(json, _vecKey(3, ".messageHash"))
+            vm.parseJsonBytes32(json, _vecKey(0, ".messageHash"))
         );
         bytes32 counter = WOTSPlusCSigs.grind(c);
-        assertEq(uint256(counter), vm.parseJsonUint(json, _vecKey(3, ".counter")));
+        assertEq(uint256(counter), vm.parseJsonUint(json, _vecKey(0, ".counter")));
         assertTrue(_verify(c.messageHash, WOTSPlusCSigs.signWithCounter(sk, c, counter)));
     }
 
@@ -284,9 +304,9 @@ contract WOTSPlusCTest is Test {
     }
 
     function test_valid_inTree() public view {
-        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, pk, treeR, treeRoot, treeIndex, keccak256("hello world"));
+        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, pk5, treeR, treeRoot, treeIndex, keccak256("hello world"));
         bytes32[66] memory sig = WOTSPlusCSigs.signWithCounter(sk, c, treeCounter);
-        assertTrue(WOTSPlusC.verify(seed, treeRoot, treeIndex, pk, c.messageHash, sig));
+        assertTrue(WOTSPlusC.verify(seed, treeRoot, treeIndex, pk5, c.messageHash, sig));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -391,7 +411,7 @@ contract WOTSPlusCTest is Test {
         uint256[64] memory db = _digits(hb, sigB);
         bool needsBackwards;
         for (uint256 i; i < 64; i++) {
-            if (db[i] >= da[i]) forged[i] = WOTSPlusCSigs.chain(seed, i, forged[i], da[i], db[i] - da[i]);
+            if (db[i] >= da[i]) forged[i] = WOTSPlusCSigs.chain(seed, 0, i, forged[i], da[i], db[i] - da[i]);
             else needsBackwards = true;
         }
         (forged[64], forged[65]) = (sigB[64], sigB[65]);
@@ -413,23 +433,56 @@ contract WOTSPlusCTest is Test {
 
     function test_treeSignature_wrongContext_fails() public view {
         bytes32 h = keccak256("hello world");
-        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, pk, treeR, treeRoot, treeIndex, h);
+        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, pk5, treeR, treeRoot, treeIndex, h);
         bytes32[66] memory sig = WOTSPlusCSigs.signWithCounter(sk, c, treeCounter);
-        assertFalse(WOTSPlusC.verify(seed, bytes32(0), 0, pk, h, sig), "standalone");
-        assertFalse(WOTSPlusC.verify(seed, treeRoot, 0, pk, h, sig), "leafIndex 0");
-        assertFalse(WOTSPlusC.verify(seed, bytes32(0), treeIndex, pk, h, sig), "root 0");
+        assertFalse(WOTSPlusC.verify(seed, bytes32(0), 0, pk5, h, sig), "standalone");
+        assertFalse(WOTSPlusC.verify(seed, treeRoot, 0, pk5, h, sig), "leafIndex 0");
+        assertFalse(WOTSPlusC.verify(seed, bytes32(0), treeIndex, pk5, h, sig), "root 0");
         for (uint256 i; i < 16; i++) {
             if (i == treeIndex) continue;
-            assertFalse(WOTSPlusC.verify(seed, treeRoot, i, pk, h, sig), string.concat("leafIndex ", vm.toString(i)));
+            assertFalse(WOTSPlusC.verify(seed, treeRoot, i, pk5, h, sig), string.concat("leafIndex ", vm.toString(i)));
         }
-        assertFalse(WOTSPlusC.verify(seed, keccak256("another root"), treeIndex, pk, h, sig), "another root");
+        assertFalse(WOTSPlusC.verify(seed, keccak256("another root"), treeIndex, pk5, h, sig), "another root");
     }
 
     function testFuzz_treeSignature_onlyOwnContext(bytes32 root, uint256 leafIndex) public view {
         bytes32 h = keccak256("hello world");
-        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, pk, treeR, treeRoot, treeIndex, h);
+        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, pk5, treeR, treeRoot, treeIndex, h);
         bytes32[66] memory sig = WOTSPlusCSigs.signWithCounter(sk, c, treeCounter);
-        assertEq(WOTSPlusC.verify(seed, root, leafIndex, pk, h, sig), root == treeRoot && leafIndex == treeIndex);
+        assertEq(WOTSPlusC.verify(seed, root, leafIndex, pk5, h, sig), root == treeRoot && leafIndex == treeIndex);
+    }
+
+    /// Chain hashes bind the leafIndex: the same secrets give a different public key at every leafIndex.
+    function test_publicKey_dependsOnLeafIndex() public view {
+        assertTrue(pk5 != pk);
+        for (uint256 L = 1; L < 8; L++) {
+            assertTrue(WOTSPlusCSigs.toPublicKey(sk, seed, L) != pk, string.concat("leafIndex ", vm.toString(L)));
+        }
+    }
+
+    /// In the leafIndex-5 tree signature, replacing any one chain value with one tweaked for another leafIndex
+    /// (same secret, same digit) must be rejected.
+    function test_chainTweakedWithOtherLeafIndex_everyChain() public view {
+        bytes32 h = keccak256("hello world");
+        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, pk5, treeR, treeRoot, treeIndex, h);
+        bytes32[66] memory sig = WOTSPlusCSigs.signWithCounter(sk, c, treeCounter);
+        (uint256[64] memory d,) = WOTSPlusCSigs.digits(c, treeCounter);
+        for (uint256 i; i < 64; i++) {
+            if (d[i] == 0) continue;
+            bytes32 original = sig[i];
+            sig[i] = WOTSPlusCSigs.chain(seed, 0, i, sk[i], 0, d[i]);
+            assertFalse(
+                WOTSPlusC.verify(seed, treeRoot, treeIndex, pk5, h, sig),
+                string.concat("leafIndex 0 chain at ", vm.toString(i))
+            );
+            sig[i] = WOTSPlusCSigs.chain(seed, 6, i, sk[i], 0, d[i]);
+            assertFalse(
+                WOTSPlusC.verify(seed, treeRoot, treeIndex, pk5, h, sig),
+                string.concat("leafIndex 6 chain at ", vm.toString(i))
+            );
+            sig[i] = original;
+        }
+        assertTrue(WOTSPlusC.verify(seed, treeRoot, treeIndex, pk5, h, sig));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -516,7 +569,7 @@ contract WOTSPlusCTest is Test {
             bytes32 original = sig[i];
             bytes32 x = sk[i];
             for (uint256 s = 1; s <= d[i]; s++) {
-                x = WOTSPlusCSigs.F(seed, i, s, x);
+                x = WOTSPlusCSigs.F(seed, 0, i, s, x);
             }
             sig[i] = x;
             assertFalse(_verify(h, sig), string.concat("wrong step index accepted at ", vm.toString(i)));
@@ -530,7 +583,7 @@ contract WOTSPlusCTest is Test {
         for (uint256 i; i < 64; i++) {
             if (d[i] == 0) continue;
             bytes32 original = sig[i];
-            sig[i] = WOTSPlusCSigs.chain(seed, (i + 1) % 64, sk[i], 0, d[i]);
+            sig[i] = WOTSPlusCSigs.chain(seed, 0, (i + 1) % 64, sk[i], 0, d[i]);
             assertFalse(_verify(h, sig), string.concat("wrong chain index accepted at ", vm.toString(i)));
             sig[i] = original;
         }
@@ -556,7 +609,7 @@ contract WOTSPlusCTest is Test {
         for (uint256 i; i < 64; i++) {
             if (d[i] == 15) continue;
             bytes32 original = sig[i];
-            sig[i] = WOTSPlusCSigs.F(seed, i, d[i], original);
+            sig[i] = WOTSPlusCSigs.F(seed, 0, i, d[i], original);
             assertFalse(_verify(h, sig), string.concat("advanced chain accepted at ", vm.toString(i)));
             sig[i] = original;
         }
@@ -568,7 +621,7 @@ contract WOTSPlusCTest is Test {
         for (uint256 i; i < 64; i++) {
             if (d[i] == 0) continue;
             bytes32 original = sig[i];
-            sig[i] = WOTSPlusCSigs.chain(seed, i, sk[i], 0, d[i] - 1);
+            sig[i] = WOTSPlusCSigs.chain(seed, 0, i, sk[i], 0, d[i] - 1);
             assertFalse(_verify(h, sig), string.concat("short chain accepted at ", vm.toString(i)));
             sig[i] = original;
         }

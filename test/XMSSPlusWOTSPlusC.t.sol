@@ -7,7 +7,7 @@ import {WOTSPlusC} from "src/WOTS+C.sol";
 import {WOTSPlusCSigs, ReferenceWOTSPlusC} from "test/WOTSPlusC.t.sol";
 
 /// Test-side XMSS signer. Spec (H = 4; see test/vectors/gen_xmss_wotsplusc_vectors.py):
-///   sk[L][i] = keccak256(privateSeed || uint256 L || uint256 i);  leaf[L] = compressed WOTS+C public key
+///   sk[L][i] = keccak256(privateSeed || uint256 L || uint256 i);  leaf[L] = compressed WOTS+C public key at leafIndex L
 ///   node at height h (1..H), index j = keccak256(publicSeed || uint256 h || uint256 j || left || right)
 ///   authPath[k] = sibling of node (L >> k) at level k
 ///   bit k of leafIndex picks the side at level k (0 = current node is the left child); leafIndex < 16
@@ -22,7 +22,7 @@ library XMSSSigs {
     }
 
     function leafKey(bytes memory privateSeed, bytes32 seed, uint256 leafIndex) internal pure returns (bytes32) {
-        return WOTSPlusCSigs.toPublicKey(leafSecrets(privateSeed, leafIndex), seed);
+        return WOTSPlusCSigs.toPublicKey(leafSecrets(privateSeed, leafIndex), seed, leafIndex);
     }
 
     function node(bytes32 seed, uint256 height, uint256 idx, bytes32 left, bytes32 right)

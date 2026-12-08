@@ -56,7 +56,7 @@ library WOTSPlusC {
         for (uint256 i; i < 64; i++) {
             bytes32 expectedTop = signature[i];
             for (uint256 j; j < 15 - digits[i]; j++) {
-                expectedTop = keccak256(abi.encodePacked(publicSeed, i, digits[i] + j, expectedTop));
+                expectedTop = keccak256(abi.encodePacked(publicSeed, leafIndex, i, digits[i] + j, expectedTop));
             }
 
             if (i == 0) {
