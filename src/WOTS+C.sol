@@ -23,50 +23,93 @@ pragma solidity ^0.8.13;
  *      - Finish each chain from signature up to the expected top.
  */
 
+import {
+    COUNTER_HASH_DOMAIN_SEPARATOR,
+    CHAIN_STEPS_DOMAIN_SEPARATOR,
+    LEAF_COMPRESSION_DOMAIN_SEPARATOR
+} from "src/Constants.sol";
+
 library WOTSPlusC {
     uint256 constant S = 600;
     uint256 constant R_INDEX = 64;
     uint256 constant COUNTER_INDEX = 65;
 
+    struct VerifyInputs {
+        bytes32 publicSeed;
+        bytes32 root;
+        uint256 layer;
+        uint256 tree;
+        uint256 leafIndex;
+        bytes32 publicKey;
+    }
+
     /// @dev The second to last index of the signature is R, random value for the signature.
     /// @dev The last index of the signature is the counter that worked.
-    /// @dev The root and leafIndex should be 0 if WOTS+C is not being used in a tree.
-    function verify(
-        bytes32 publicSeed,
-        bytes32 root,
-        uint256 leafIndex,
-        bytes32 publicKey,
-        bytes32 messageHash,
-        bytes32[66] memory signature
-    ) internal pure returns (bool) {
+    /// @dev The leafIndex should be 0 if WOTS+C is not being used in a tree.
+    /// @dev The root, layer and tree should be 0 if WOTS+C is not being used in a hypertree.
+    function verify(VerifyInputs memory verifyInputs, bytes32 messageHash, bytes32[66] memory signature)
+        internal
+        pure
+        returns (bool)
+    {
         // Check valid signature.
-        // Get hash.
-        bytes32 digest = keccak256(abi.encodePacked(signature[R_INDEX], root, leafIndex, messageHash));
-        bytes32 hash = keccak256(abi.encodePacked(publicSeed, publicKey, digest, signature[COUNTER_INDEX]));
+        // Get digest.
+        // If the layer is 1, then we are at the top tree signing a bottom root of layer 0
+        // so no need to make a digest.
+        bytes32 digest = verifyInputs.layer == 1
+            ? messageHash
+            : keccak256(abi.encodePacked(signature[R_INDEX], verifyInputs.root, verifyInputs.leafIndex, messageHash));
+        // Get the counter hash.
+        bytes32 counterHash = keccak256(
+            abi.encodePacked(
+                verifyInputs.publicSeed,
+                verifyInputs.layer,
+                verifyInputs.tree,
+                COUNTER_HASH_DOMAIN_SEPARATOR,
+                verifyInputs.leafIndex,
+                digest,
+                signature[COUNTER_INDEX]
+            )
+        );
         // Split into digits.
         uint256[] memory digits = new uint256[](64);
-        uint256 sum;
+        uint256 sum = 0;
         for (uint256 i; i < 64; i++) {
-            sum += digits[i] = (uint256(hash) >> (252 - (i * 4))) & 15;
+            sum += digits[i] = (uint256(counterHash) >> (252 - (i * 4))) & 15;
         }
         if (sum != S) return false;
 
         // Check signature.
-        bytes32 expectedPublicKey;
+        bytes32[] memory publicKeys = new bytes32[](64);
         for (uint256 i; i < 64; i++) {
             bytes32 expectedTop = signature[i];
             for (uint256 j; j < 15 - digits[i]; j++) {
-                expectedTop = keccak256(abi.encodePacked(publicSeed, leafIndex, i, digits[i] + j, expectedTop));
+                expectedTop = keccak256(
+                    abi.encodePacked(
+                        verifyInputs.publicSeed,
+                        verifyInputs.layer,
+                        verifyInputs.tree,
+                        CHAIN_STEPS_DOMAIN_SEPARATOR,
+                        verifyInputs.leafIndex,
+                        i,
+                        digits[i] + j,
+                        expectedTop
+                    )
+                );
             }
-
-            if (i == 0) {
-                expectedPublicKey = expectedTop;
-                continue;
-            }
-
-            expectedPublicKey = keccak256(abi.encodePacked(expectedPublicKey, expectedTop));
+            publicKeys[i] = expectedTop;
         }
 
-        return publicKey == expectedPublicKey;
+        bytes32 expectedPublicKey = keccak256(
+            abi.encodePacked(
+                verifyInputs.publicSeed,
+                verifyInputs.layer,
+                verifyInputs.tree,
+                LEAF_COMPRESSION_DOMAIN_SEPARATOR,
+                verifyInputs.leafIndex,
+                publicKeys
+            )
+        );
+        return verifyInputs.publicKey == expectedPublicKey;
     }
 }

@@ -6,16 +6,16 @@ Independent reference implementation; WOTS+C pieces are reused from gen_wotsplus
 
 Scheme (H = 4, 16 leaves):
   - leaf L keypair      : sk[L][i] = keccak256(privateSeed || uint256(L) || uint256(i)), i < 64
-                          leaf[L]  = compressed WOTS+C public key of those secrets, with leafIndex = L in
-                                     every chain hash (all leaves share one publicSeed)
+                          leaf[L]  = compressed WOTS+C public key of those secrets at address
+                                     (layer 0, tree 0, leafIndex L) (all leaves share one publicSeed)
   - tree                : node at height h (1..H), index j = keccak256(publicSeed || uint256(h) || uint256(j) || left || right)
                           where left/right are its children at height h - 1, index 2j / 2j + 1; root = public key
   - auth path           : authPath[k] = sibling of node (L >> k) at level k, bottom-up
   - verify              : leafIndex < 2^H; walk up from leaf using bit k of leafIndex at level k
                           (0 -> current node is the left child); result == root;
-                          then WOTS+C verify(publicSeed, root, leafIndex, leaf, messageHash, signature)
+                          and WOTS+C verify(publicSeed, root, layer 0, tree 0, leafIndex, leaf, messageHash, signature)
   - WOTS+C signature    : as test/vectors/gen_wotsplusc_vectors.py, with root = the XMSS root and
-                          leafIndex = L in the digest (so every leaf grinds its own counter).
+                          address (0, 0, L) (so every leaf grinds its own counter).
                           R = keccak256("R" || message || uint256(L)) (deterministic for reproducibility)
 
 Usage:  python3 test/vectors/gen_xmss_wotsplusc_vectors.py > test/vectors/xmss_wotsplusc.json
@@ -29,7 +29,7 @@ from multiprocessing import Pool
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen_lamport_vectors import keccak256, u256, hx  # noqa: E402
 from gen_wotsplusc_vectors import (  # noqa: E402
-    S, MAX, LEN, chain, compress, digits_for, grind, make_R, sign_digits, verify as wots_verify,
+    S, MAX, LEN, chain, digits_for, grind, keygen, make_R, sign_digits, verify as wots_verify,
 )
 
 H = 4
@@ -43,8 +43,7 @@ def leaf_secrets(private_seed, L):
 
 def leaf_key(private_seed, seed, L):
     sk = leaf_secrets(private_seed, L)
-    tops = [chain(seed, sk[i], i, 0, MAX, leaf=L) for i in range(LEN)]
-    return sk, compress(tops)
+    return sk, keygen(sk, seed, (0, 0, L))[1]
 
 
 def node(seed, height, idx, left, right):
@@ -93,7 +92,7 @@ def merkle_ok(seed, leaf, L, path, root):
 
 
 def verify(root, seed, leaf, L, path, mh, sig):
-    return merkle_ok(seed, leaf, L, path, root) and wots_verify((seed, leaf), root, u256(L), mh, sig)
+    return merkle_ok(seed, leaf, L, path, root) and wots_verify(seed, root, (0, 0, L), leaf, mh, sig)
 
 
 class Key:
@@ -121,30 +120,32 @@ def main():
     signs += [(A.name, 3, "empty message"), (A.name, 10, "multi-block message (300 bytes)"),
               (A.name, 6, "other message"), (B.name, 9, "key B message"), (B.name, 6, "key B message")]
 
-    def job(key, L, name, root=None, idx=None):
+    def job(key, L, name, root=None, addr=None):
         k = keys[key]
         root = k.root if root is None else root
-        idx = u256(L) if idx is None else idx
+        addr = (0, 0, L) if addr is None else addr
         mh = keccak256(messages[name])
-        return (k.seed, k.leaves[L], make_R(messages[name], u256(L)), root, idx, mh, S, 0, "correct")
+        return (k.seed, addr, make_R(messages[name], u256(L)), root, mh, S, 0, "correct")
 
     jobs = {s: job(*s) for s in signs}
     # Leaf 6 "hello world" signed in the wrong WOTS+C context.
-    jobs["standalone"] = job(A.name, 6, "hello world", root=ZERO, idx=ZERO)
-    jobs["leafIndex7"] = job(A.name, 6, "hello world", idx=u256(7))
+    jobs["standalone"] = job(A.name, 6, "hello world", root=ZERO, addr=(0, 0, 0))
+    jobs["leafIndex7"] = job(A.name, 6, "hello world", addr=(0, 0, 7))
+    jobs["tree1"] = job(A.name, 6, "hello world", addr=(0, 1, 6))
+    jobs["layer1"] = job(A.name, 6, "hello world", addr=(1, 0, 6))
     jobs["rootB"] = job(A.name, 6, "hello world", root=B.root)
 
     with Pool() as pool:
         ctr = dict(zip(jobs, pool.map(grind, list(jobs.values()))))
 
-    def wots_sign(key, L, name, c, root=None, idx=None):
+    def wots_sign(key, L, name, c, root=None, addr=None):
         k = keys[key]
         root = k.root if root is None else root
-        idx = u256(L) if idx is None else idx
+        addr = (0, 0, L) if addr is None else addr
         R = make_R(messages[name], u256(L))
         mh = keccak256(messages[name])
-        d = digits_for(k.seed, k.leaves[L], R, root, idx, mh, u256(c))
-        return sign_digits(k.sks[L], k.seed, d, R, u256(c), leaf=int.from_bytes(idx, "big"))
+        d = digits_for(k.seed, addr, R, root, mh, u256(c))
+        return sign_digits(k.sks[L], k.seed, addr, d, R, u256(c))
 
     vectors = []
 
@@ -226,9 +227,13 @@ def main():
 
     # ----- Invalid: WOTS+C context binding (Merkle proof valid). -------------
     add("invalid/leaf 6: WOTS+C signed standalone (root = leafIndex = 0)", A, leaf, L, path, mh,
-        wots_sign(A.name, 6, "hello world", ctr["standalone"], root=ZERO, idx=ZERO), False)
+        wots_sign(A.name, 6, "hello world", ctr["standalone"], root=ZERO, addr=(0, 0, 0)), False)
     add("invalid/leaf 6: WOTS+C signed with leafIndex 7", A, leaf, L, path, mh,
-        wots_sign(A.name, 6, "hello world", ctr["leafIndex7"], idx=u256(7)), False)
+        wots_sign(A.name, 6, "hello world", ctr["leafIndex7"], addr=(0, 0, 7)), False)
+    add("invalid/leaf 6: WOTS+C signed at tree 1", A, leaf, L, path, mh,
+        wots_sign(A.name, 6, "hello world", ctr["tree1"], addr=(0, 1, 6)), False)
+    add("invalid/leaf 6: WOTS+C signed at layer 1", A, leaf, L, path, mh,
+        wots_sign(A.name, 6, "hello world", ctr["layer1"], addr=(1, 0, 6)), False)
     add("invalid/leaf 6: WOTS+C signed with key B's root", A, leaf, L, path, mh,
         wots_sign(A.name, 6, "hello world", ctr["rootB"], root=B.root), False)
 
@@ -246,10 +251,10 @@ def main():
         bad = list(sig)
         bad[i] = bytes(x ^ y for x, y in zip(bad[i], b"\x00" * 31 + b"\x01"))
         add(f"invalid/leaf 6: WOTS+C element {i} corrupted", A, leaf, L, path, mh, bad, False)
-    d = digits_for(A.seed, leaf, sig[64], A.root, u256(L), mh, sig[65])
+    d = digits_for(A.seed, (0, 0, L), sig[64], A.root, mh, sig[65])
     i = next(i for i in range(LEN) if d[i] < MAX)
     bad = list(sig)
-    bad[i] = chain(A.seed, bad[i], i, d[i], 1, leaf=L)
+    bad[i] = chain(A.seed, (0, 0, L), bad[i], i, d[i], 1)
     add(f"invalid/leaf 6: WOTS+C chain {i} advanced one step", A, leaf, L, path, mh, bad, False)
 
     out = {

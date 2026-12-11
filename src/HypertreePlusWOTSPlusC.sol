@@ -21,16 +21,19 @@ pragma solidity ^0.8.13;
  */
 
 import {WOTSPlusC} from "src/WOTS+C.sol";
+import {TREE_NODE_DOMAIN_SEPARATOR} from "src/Constants.sol";
 
 library HypertreePlusWOTSPlusC {
     uint256 constant S = 600;
     uint256 constant H = 4; // We use height as 4 here.
 
     struct SigningPublicKeyInfo {
-        bytes32 root;
+        bytes32 topRoot;
+        bytes32 bottomRoot;
         bytes32 publicSeed;
-        bytes32 compressedSigningPublicKey;
         uint256 leafIndex;
+        bytes32 topCompressedSigningPublicKey;
+        bytes32 bottomCompressedSigningPublicKey;
         bytes32[H] topAuthPath;
         bytes32[H] bottomAuthPath;
     }
@@ -42,38 +45,94 @@ library HypertreePlusWOTSPlusC {
         bytes32[66] bottomSig;
     }
 
+    struct TreeNodeHashInputs {
+        bytes32 value;
+        uint256 layer;
+        uint256 leafIndex;
+        bytes32[H] path;
+        bytes32 expectedRoot;
+        bytes32 publicSeed;
+    }
+
     function verify(SigningPublicKeyInfo memory s, bytes32 messageHash, Signature memory sig)
         internal
         pure
         returns (bool)
     {
+        uint256 tree = s.leafIndex / (2 ** H);
+
         // Verify the message signature.
-        // WOTSPlusC.verify()
+        bool isValid = WOTSPlusC.verify(
+            WOTSPlusC.VerifyInputs(s.publicSeed, s.topRoot, 0, tree, s.leafIndex, s.bottomCompressedSigningPublicKey),
+            messageHash,
+            sig.bottomSig
+        );
+        if (!isValid) return false;
+
+        // Verify the bottom compressed signing key is in the tree with root, bottomRoot.
+        isValid = verifyMerkleTree(
+            TreeNodeHashInputs(
+                s.bottomCompressedSigningPublicKey, 0, s.leafIndex, s.bottomAuthPath, s.bottomRoot, s.publicSeed
+            )
+        );
+        if (!isValid) return false;
+
+        // Verify the bottomRoot is signed by the expected top leaf WOTS+C key.
+        isValid = WOTSPlusC.verify(
+            WOTSPlusC.VerifyInputs(s.publicSeed, bytes32(0), 1, 0, tree, s.topCompressedSigningPublicKey),
+            s.bottomRoot,
+            sig.topSig
+        );
+        if (!isValid) return false;
+
+        // Verify the top compressed signing key is in the tree with root topRoot.
+        isValid = verifyMerkleTree(
+            TreeNodeHashInputs(s.topCompressedSigningPublicKey, 1, tree, s.topAuthPath, s.topRoot, s.publicSeed)
+        );
+        if (!isValid) return false;
+
+        return true;
     }
 
     /// @dev The encoding of a leaf is keccak(publicSeed, parentHeight, parentIdx, l, r).
-    function verifyMerkleTree(
-        bytes32 value,
-        uint256 layer,
-        uint256 leafIndex,
-        bytes32[H] memory path,
-        bytes32 expectedRoot,
-        bytes32 publicSeed
-    ) private pure returns (bool) {
-        uint256 index = leafIndex;
-        bytes32 currentVal = value;
+    function verifyMerkleTree(TreeNodeHashInputs memory treeNodeHashInputs) private pure returns (bool) {
+        uint256 index = treeNodeHashInputs.leafIndex;
+        bytes32 currentVal = treeNodeHashInputs.value;
+        uint256 tree = index / (2 ** H);
+
         for (uint256 i; i < H; i++) {
             uint256 parentHeight = i + 1;
             uint256 parentIdx = index / 2;
-            uint256 tree = index / (2 ** H);
 
             currentVal = index % 2 == 0
-                ? keccak256(abi.encodePacked(publicSeed, layer, tree, parentHeight, parentIdx, currentVal, path[i]))
-                : keccak256(abi.encodePacked(publicSeed, parentHeight, parentIdx, path[i], currentVal));
+                ? keccak256(
+                    abi.encodePacked(
+                        treeNodeHashInputs.publicSeed,
+                        treeNodeHashInputs.layer,
+                        tree,
+                        TREE_NODE_DOMAIN_SEPARATOR,
+                        parentHeight,
+                        parentIdx,
+                        currentVal,
+                        treeNodeHashInputs.path[i]
+                    )
+                )
+                : keccak256(
+                    abi.encodePacked(
+                        treeNodeHashInputs.publicSeed,
+                        treeNodeHashInputs.layer,
+                        tree,
+                        TREE_NODE_DOMAIN_SEPARATOR,
+                        parentHeight,
+                        parentIdx,
+                        treeNodeHashInputs.path[i],
+                        currentVal
+                    )
+                );
 
             index /= 2;
         }
 
-        return currentVal == expectedRoot;
+        return currentVal == treeNodeHashInputs.expectedRoot;
     }
 }

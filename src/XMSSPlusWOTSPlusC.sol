@@ -43,13 +43,16 @@ library XMSSPlusWOTSPlusC {
         pure
         returns (bool)
     {
-        // Check that `s.compressedSigningPublicKey` is in the tree with root `s.root` using `s.authPath` and `s.leafIndex`.
-        bool isSubPublicKey =
-            verifyMerkleTree(s.compressedSigningPublicKey, s.leafIndex, s.authPath, s.root, s.publicSeed);
-        if (!isSubPublicKey) return false;
-
         // Verify the WOTS+C signature.
-        return WOTSPlusC.verify(s.publicSeed, s.root, s.leafIndex, s.compressedSigningPublicKey, messageHash, signature);
+        bool isValidSig = WOTSPlusC.verify(
+            WOTSPlusC.VerifyInputs(s.publicSeed, s.root, 0, 0, s.leafIndex, s.compressedSigningPublicKey),
+            messageHash,
+            signature
+        );
+        if (!isValidSig) return false;
+
+        // Check that `s.compressedSigningPublicKey` is in the tree with root `s.root` using `s.authPath` and `s.leafIndex`.
+        return verifyMerkleTree(s.compressedSigningPublicKey, s.leafIndex, s.authPath, s.root, s.publicSeed);
     }
 
     /// @dev The encoding of a leaf is keccak(publicSeed, parentHeight, parentIdx, l, r).

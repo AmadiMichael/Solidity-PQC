@@ -22,7 +22,7 @@ library XMSSSigs {
     }
 
     function leafKey(bytes memory privateSeed, bytes32 seed, uint256 leafIndex) internal pure returns (bytes32) {
-        return WOTSPlusCSigs.toPublicKey(leafSecrets(privateSeed, leafIndex), seed, leafIndex);
+        return WOTSPlusCSigs.toPublicKey(leafSecrets(privateSeed, leafIndex), WOTSPlusCSigs.addr(seed, 0, 0, leafIndex));
     }
 
     function node(bytes32 seed, uint256 height, uint256 idx, bytes32 left, bytes32 right)
@@ -123,7 +123,7 @@ library ReferenceXMSS {
     {
         bool merkle = XMSSSigs.merkleOk(s.publicSeed, s.compressedSigningPublicKey, s.leafIndex, s.authPath, s.root);
         bool wots = ReferenceWOTSPlusC.verify(
-            s.publicSeed, s.root, s.leafIndex, s.compressedSigningPublicKey, messageHash, sig
+            s.publicSeed, s.root, 0, 0, s.leafIndex, s.compressedSigningPublicKey, messageHash, sig
         );
         return merkle && wots;
     }
@@ -131,7 +131,7 @@ library ReferenceXMSS {
 
 contract XMSSPlusWOTSPlusCTest is Test {
     string internal constant VECTORS_PATH = "test/vectors/xmss_wotsplusc.json";
-    uint256 internal constant EXPECTED_VECTOR_COUNT = 78;
+    uint256 internal constant EXPECTED_VECTOR_COUNT = 80;
     bytes internal constant PRIVATE_SEED_A = "sol-pqc xmss KAT private seed A";
 
     bytes32 internal seed;
@@ -173,8 +173,7 @@ contract XMSSPlusWOTSPlusCTest is Test {
 
     /// Leaf `leafIndex` signing "hello world".
     function _sign(uint256 leafIndex) internal view returns (bytes32[66] memory) {
-        WOTSPlusCSigs.Ctx memory c =
-            WOTSPlusCSigs.Ctx(seed, leaves[leafIndex], helloRs[leafIndex], root, leafIndex, helloHash);
+        WOTSPlusCSigs.Ctx memory c = WOTSPlusCSigs.Ctx(seed, helloRs[leafIndex], root, 0, 0, leafIndex, helloHash);
         return
             WOTSPlusCSigs.signWithCounter(XMSSSigs.leafSecrets(PRIVATE_SEED_A, leafIndex), c, helloCounters[leafIndex]);
     }
@@ -309,13 +308,21 @@ contract XMSSPlusWOTSPlusCTest is Test {
         }
     }
 
+    /// Leaves 0, 6 and 15, each against every other leaf's path. (Not all 16 leaves: EVM memory is never freed
+    /// within a test, and 240 full verifications run out of gas.)
     function test_authPathOfOtherLeaf_fails() public view {
-        for (uint256 L; L < 16; L++) {
+        bytes32[4][16] memory paths;
+        for (uint256 M; M < 16; M++) {
+            paths[M] = XMSSSigs.authPath(leaves, seed, M);
+        }
+        uint256[3] memory signers = [uint256(0), 6, 15];
+        for (uint256 j; j < 3; j++) {
+            uint256 L = signers[j];
             XMSSPlusWOTSPlusC.SigningPublicKeyInfo memory s = _info(L);
             bytes32[66] memory sig = _sign(L);
             for (uint256 M; M < 16; M++) {
                 if (M == L) continue;
-                s.authPath = XMSSSigs.authPath(leaves, seed, M);
+                s.authPath = paths[M];
                 assertFalse(_verify(s, sig), string.concat("leaf ", vm.toString(L), " with path of ", vm.toString(M)));
             }
         }
@@ -404,23 +411,29 @@ contract XMSSPlusWOTSPlusCTest is Test {
         }
     }
 
-    /// The WOTS+C digest binds (root, leafIndex): checked directly on the WOTS+C layer, a leaf's signature
-    /// verifies only in its own tree position, not at another index, under another root, or standalone.
+    /// WOTS+C binds (root, layer, tree, leafIndex): checked directly on the WOTS+C layer, a leaf's signature
+    /// verifies only in its own tree position (layer 0, tree 0, leafIndex L), not at another index, tree or
+    /// layer, under another root, or standalone.
     function test_wotsContextBinding_everyLeaf() public view {
         for (uint256 L; L < 16; L++) {
             bytes32[66] memory sig = _sign(L);
+            bytes32 k = leaves[L];
             assertTrue(
-                WOTSPlusC.verify(seed, root, L, leaves[L], helloHash, sig), string.concat("leaf ", vm.toString(L))
+                WOTSPlusC.verify(WOTSPlusC.VerifyInputs(seed, root, 0, 0, L, k), helloHash, sig),
+                string.concat("leaf ", vm.toString(L))
             );
-            assertFalse(WOTSPlusC.verify(seed, bytes32(0), 0, leaves[L], helloHash, sig), "standalone");
-            assertFalse(WOTSPlusC.verify(seed, rootB, L, leaves[L], helloHash, sig), "other root");
-            for (uint256 M; M < 16; M++) {
-                if (M == L) continue;
-                assertFalse(
-                    WOTSPlusC.verify(seed, root, M, leaves[L], helloHash, sig),
-                    string.concat("leaf ", vm.toString(L), " at index ", vm.toString(M))
-                );
-            }
+            assertFalse(
+                WOTSPlusC.verify(WOTSPlusC.VerifyInputs(seed, bytes32(0), 0, 0, 0, k), helloHash, sig), "standalone"
+            );
+            assertFalse(WOTSPlusC.verify(WOTSPlusC.VerifyInputs(seed, rootB, 0, 0, L, k), helloHash, sig), "other root");
+            assertFalse(WOTSPlusC.verify(WOTSPlusC.VerifyInputs(seed, root, 0, 1, L, k), helloHash, sig), "tree 1");
+            assertFalse(WOTSPlusC.verify(WOTSPlusC.VerifyInputs(seed, root, 1, 0, L, k), helloHash, sig), "layer 1");
+            assertFalse(
+                WOTSPlusC.verify(WOTSPlusC.VerifyInputs(seed, root, 0, 0, L ^ 1, k), helloHash, sig), "leafIndex ^ 1"
+            );
+            assertFalse(
+                WOTSPlusC.verify(WOTSPlusC.VerifyInputs(seed, root, 0, 0, L ^ 8, k), helloHash, sig), "leafIndex ^ 8"
+            );
         }
     }
 

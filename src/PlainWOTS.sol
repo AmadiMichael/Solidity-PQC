@@ -53,7 +53,7 @@ library PlainWOTS {
         pure
         returns (bool)
     {
-        uint256 checksum;
+        uint256 checksum = 0;
 
         for (uint256 i; i < 67; i++) {
             (uint256 value, uint256 shiftBy) =
